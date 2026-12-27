@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 80" fill="none" class="w-full h-auto">
+  <defs>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e2229"/>
+      <stop offset="100%" stop-color="#0a0c10"/>
+    </linearGradient>
+    <linearGradient id="redGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff2a3b"/>
+      <stop offset="100%" stop-color="#b20000"/>
+    </linearGradient>
+    <linearGradient id="silverGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+  </defs>
+  
+  <!-- Emblem Shield -->
+  <g transform="translate(10, 8)">
+    <!-- Outer Shield border -->
+    <path d="M32 2 L58 14 L58 38 C58 54 46 64 32 68 C18 64 6 54 6 38 L6 14 Z" fill="url(#shieldGrad)" stroke="url(#redGrad)" stroke-width="2.5" stroke-linejoin="round"/>
+    
+    <!-- Red Dynamic Slash / Wings -->
+    <path d="M12 20 L32 30 L52 20 L32 14 Z" fill="url(#redGrad)" opacity="0.9"/>
+    <path d="M32 24 L48 33 L32 62 L16 33 Z" fill="#121212"/>
+    
+    <!-- Stylized 'A' Crest -->
+    <path d="M32 28 L42 50 L36 50 L32 40 L28 50 L22 50 Z" fill="url(#silverGrad)"/>
+    <polygon points="26,45 38,45 35,42 29,42" fill="url(#redGrad)"/>
+  </g>
+  
+  <!-- Wordmark -->
+  <text x="82" y="47" font-family="'Oswald', sans-serif" font-weight="700" font-size="34" letter-spacing="1.5" fill="#121212">
+    AURA<tspan fill="#b20000">TINT</tspan>
+  </text>
+  <text x="84" y="62" font-family="'Assistant', sans-serif" font-weight="600" font-size="9" letter-spacing="4" fill="#666666">
+    SMART AUTOMOTIVE TINT
+  </text>
+</svg>

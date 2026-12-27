@@ -1,0 +1,32 @@
+@import "tailwindcss";
+
+@layer utilities {
+  .font-heading {
+    font-family: 'Oswald', sans-serif;
+  }
+  .font-body {
+    font-family: 'Assistant', sans-serif;
+  }
+}
+
+:root {
+  --color-brand-red: #b20000;
+  --color-brand-green: #055c38;
+}
+
+/* Smooth marquee scroll animation */
+@keyframes marquee {
+  0% { transform: translateX(0%); }
+  100% { transform: translateX(-50%); }
+}
+
+.animate-marquee {
+  display: flex;
+  width: 200%;
+  animation: marquee 25s linear infinite;
+}
+
+.animate-marquee:hover {
+  animation-play-state: paused;
+}
+
