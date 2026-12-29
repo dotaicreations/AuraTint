@@ -30,6 +30,7 @@ import {
 } from './server/email.ts';
 import {
   checkLoginRateLimit,
+  claimInitialAdmin,
   clearLoginAttempts,
   createAdminSession,
   destroyAdminSession,
@@ -506,8 +507,50 @@ async function startServer() {
     const session = getActiveSession(req);
     return res.json({
       configured: authCfg.passwordConfigured,
+      setupRequired: authCfg.setupRequired,
+      ...(authCfg.setupRequired ? { defaultUsername: authCfg.envUsername } : {}),
+      source: authCfg.source,
       authenticated: Boolean(session),
       username: session?.username,
+    });
+  });
+
+  app.post('/api/admin/setup', (req: Request, res: Response) => {
+    const clientIp = sanitizeText(req.ip || req.socket.remoteAddress || 'unknown', 80);
+    const rateCheck = checkLoginRateLimit(clientIp);
+    if (!rateCheck.allowed) {
+      return res.status(429).json({
+        error: `Too many attempts. Please wait ${rateCheck.retryAfterSec ?? 60} seconds before trying again.`,
+      });
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const username = sanitizeText(body.username, 64);
+    const password = typeof body.password === 'string' ? body.password.slice(0, 200) : '';
+    const confirmPassword =
+      typeof body.confirmPassword === 'string' ? body.confirmPassword.slice(0, 200) : '';
+
+    if (!username || !password) {
+      return res.status(400).json({ error: 'Enter both username and password.' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match.' });
+    }
+
+    const result = claimInitialAdmin(username, password);
+    if (!result.ok) {
+      recordFailedLogin(clientIp);
+      const status = result.reason === 'invalid' ? 400 : 409;
+      return res.status(status).json({ error: result.message });
+    }
+
+    clearLoginAttempts(clientIp);
+    const session = createAdminSession(result.username);
+    return res.status(201).json({
+      token: session.token,
+      username: session.username,
+      source: 'claimed',
+      expiresAt: new Date(session.expiresAt).toISOString(),
     });
   });
 
@@ -531,7 +574,7 @@ async function startServer() {
     const check = verifyAdminCredentials(username, password);
     if (!check.configured) {
       return res.status(503).json({
-        error: 'Admin password is not configured yet. Add ADMIN_PASSWORD (and optional ADMIN_USERNAME) in Settings → Secrets.',
+        error: 'Admin password has not been set up yet. Complete the first-run setup form above or add ADMIN_PASSWORD in Settings → Secrets.',
       });
     }
 
@@ -596,6 +639,7 @@ async function startServer() {
         flutterwave: getPublicReadinessStatus(),
         notifications: getPublicEmailReadiness(),
         adminConfigured: getAdminAuthConfig().passwordConfigured,
+        adminAuthSource: getAdminAuthConfig().source,
       },
     });
   });

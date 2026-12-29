@@ -105,10 +105,11 @@ interface AdminDashboardData {
       provider: 'smtp' | 'resend' | 'none';
     };
     adminConfigured: boolean;
+    adminAuthSource?: 'env' | 'claimed' | 'none';
   };
 }
 
-const SESSION_KEY = 'auratint_admin_token';
+const LEGACY_SESSION_KEY = 'auratint_admin_token';
 
 function formatDateTime(iso: string): string {
   try {
@@ -125,15 +126,10 @@ function formatDateTime(iso: string): string {
 }
 
 export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
-  const [token, setToken] = useState<string | null>(() => {
-    try {
-      return sessionStorage.getItem(SESSION_KEY);
-    } catch {
-      return null;
-    }
-  });
+  // Hold the admin bearer token in React memory only (never in localStorage or sessionStorage).
+  const [token, setToken] = useState<string | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [adminConfigured, setAdminConfigured] = useState(true);
+  const [setupRequired, setSetupRequired] = useState(false);
   const [adminUsername, setAdminUsername] = useState<string>('');
 
   const [loginUsername, setLoginUsername] = useState('');
@@ -141,6 +137,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
   const [showPassword, setShowPassword] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+
+  const [setupUsername, setSetupUsername] = useState('AuraTint');
+  const [setupPassword, setSetupPassword] = useState('');
+  const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [isSettingUp, setIsSettingUp] = useState(false);
 
   const [activeTab, setActiveTab] = useState<'orders' | 'cards' | 'inquiries' | 'system'>('orders');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -162,15 +164,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
 
   const saveToken = (next: string | null) => {
     setToken(next);
-    try {
-      if (next) {
-        sessionStorage.setItem(SESSION_KEY, next);
-      } else {
-        sessionStorage.removeItem(SESSION_KEY);
-      }
-    } catch {
-      // ignore storage restrictions
-    }
   };
 
   const fetchDashboard = useCallback(async (activeToken: string) => {
@@ -199,24 +192,31 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     }
   }, []);
 
-  // Verify existing session on mount
+  // Check admin setup/configuration state once on mount and clear any legacy stored token.
   useEffect(() => {
-    let cancelled = false;
-    const headers: Record<string, string> = {};
-    if (token) headers.Authorization = `Bearer ${token}`;
+    try {
+      sessionStorage.removeItem(LEGACY_SESSION_KEY);
+      localStorage.removeItem(LEGACY_SESSION_KEY);
+    } catch {
+      // ignore storage restrictions
+    }
 
-    fetch('/api/admin/status', { headers })
+    let cancelled = false;
+    fetch('/api/admin/status')
       .then((res) => res.json())
-      .then((data: { configured: boolean; authenticated: boolean; username?: string }) => {
-        if (cancelled) return;
-        setAdminConfigured(Boolean(data.configured));
-        if (data.authenticated && token) {
-          setAdminUsername(data.username || 'AuraTint');
-          void fetchDashboard(token);
-        } else if (token) {
-          saveToken(null);
+      .then(
+        (data: {
+          configured: boolean;
+          setupRequired?: boolean;
+          defaultUsername?: string;
+        }) => {
+          if (cancelled) return;
+          setSetupRequired(Boolean(data.setupRequired));
+          if (data.setupRequired && data.defaultUsername) {
+            setSetupUsername(data.defaultUsername);
+          }
         }
-      })
+      )
       .catch(() => {
         // non-fatal
       })
@@ -227,7 +227,51 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     return () => {
       cancelled = true;
     };
-  }, [token, fetchDashboard]);
+  }, []);
+
+  const handleSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSetupError(null);
+    if (setupPassword.length < 8) {
+      setSetupError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (setupPassword !== setupConfirmPassword) {
+      setSetupError('Passwords do not match.');
+      return;
+    }
+
+    setIsSettingUp(true);
+    try {
+      const res = await fetch('/api/admin/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: setupUsername.trim(),
+          password: setupPassword,
+          confirmPassword: setupConfirmPassword,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSetupError(data.error || 'Could not complete admin setup.');
+        if (res.status === 409) {
+          setSetupRequired(false);
+        }
+        return;
+      }
+      setSetupPassword('');
+      setSetupConfirmPassword('');
+      setSetupRequired(false);
+      setAdminUsername(data.username || setupUsername.trim());
+      saveToken(data.token);
+      await fetchDashboard(data.token);
+    } catch {
+      setSetupError('Network error during setup. Please try again.');
+    } finally {
+      setIsSettingUp(false);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -244,6 +288,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 503) {
+          setSetupRequired(true);
+        }
         setLoginError(data.error || 'Unable to sign in.');
         return;
       }
@@ -380,93 +427,189 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
             </div>
             <div className="space-y-1">
               <h1 className="font-heading text-xl font-bold uppercase tracking-wide text-white">
-                Admin Panel
+                {setupRequired ? 'First-Run Admin Setup' : 'Admin Panel'}
               </h1>
               <p className="text-xs text-neutral-400">
-                Sign in to manage orders, fitment questions, and contact inquiries.
+                {setupRequired
+                  ? 'No admin password is set yet. Create your admin login below to access the panel right away.'
+                  : 'Sign in to manage orders, fitment questions, and contact inquiries.'}
               </p>
             </div>
           </div>
 
-          {!adminConfigured && (
-            <div className="p-3.5 rounded-lg bg-amber-950/70 border border-amber-600/50 text-amber-200 text-xs flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <p className="leading-relaxed">
-                Set <code className="font-mono bg-black/40 px-1 rounded-xs">ADMIN_USERNAME</code> and{' '}
-                <code className="font-mono bg-black/40 px-1 rounded-xs">ADMIN_PASSWORD</code> in{' '}
-                <strong>Settings → Secrets</strong> to enable admin sign-in.
-              </p>
-            </div>
-          )}
-
-          {loginError && (
-            <div className="p-3 rounded-md bg-red-950/70 border border-red-700/60 text-red-200 text-xs flex items-start gap-2">
-              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-              <span>{loginError}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleLogin} className="space-y-4">
-            <div>
-              <label htmlFor="admin-username" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
-                Username
-              </label>
-              <input
-                id="admin-username"
-                type="text"
-                autoComplete="username"
-                required
-                value={loginUsername}
-                onChange={(e) => setLoginUsername(e.target.value)}
-                placeholder="Enter username"
-                className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="admin-password" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
-                Password
-              </label>
-              <div className="relative">
-                <input
-                  id="admin-password"
-                  type={showPassword ? 'text' : 'password'}
-                  autoComplete="current-password"
-                  required
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="Enter password"
-                  className="w-full px-3.5 py-2.5 pr-10 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white cursor-pointer"
-                  aria-label={showPassword ? 'Hide password' : 'Show password'}
-                >
-                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
+          {setupRequired ? (
+            <>
+              <div className="p-3.5 rounded-lg bg-amber-950/70 border border-amber-600/50 text-amber-200 text-xs flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">
+                  To persist your login across server restarts (or before sharing/deploying), also add{' '}
+                  <code className="font-mono bg-black/40 px-1 rounded-xs">ADMIN_USERNAME</code> and{' '}
+                  <code className="font-mono bg-black/40 px-1 rounded-xs">ADMIN_PASSWORD</code> in{' '}
+                  <strong>Settings → Secrets</strong>.
+                </p>
               </div>
-            </div>
 
-            <button
-              type="submit"
-              disabled={isLoggingIn}
-              className="w-full py-3.5 bg-[#055c38] hover:bg-[#044a2d] disabled:bg-neutral-700 text-white font-heading font-bold uppercase tracking-wider text-sm rounded-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              {isLoggingIn ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Signing In...</span>
-                </>
-              ) : (
-                <>
-                  <Lock className="w-4 h-4" />
-                  <span>Sign In</span>
-                </>
+              {setupError && (
+                <div className="p-3 rounded-md bg-red-950/70 border border-red-700/60 text-red-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{setupError}</span>
+                </div>
               )}
-            </button>
-          </form>
+
+              <form onSubmit={handleSetup} className="space-y-4">
+                <div>
+                  <label htmlFor="admin-setup-username" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
+                    Admin Username
+                  </label>
+                  <input
+                    id="admin-setup-username"
+                    type="text"
+                    autoComplete="username"
+                    required
+                    minLength={2}
+                    maxLength={64}
+                    value={setupUsername}
+                    onChange={(e) => setSetupUsername(e.target.value)}
+                    placeholder="Enter username"
+                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="admin-setup-password" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
+                    Create Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="admin-setup-password"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      required
+                      minLength={8}
+                      value={setupPassword}
+                      onChange={(e) => setSetupPassword(e.target.value)}
+                      placeholder="At least 8 characters"
+                      className="w-full px-3.5 py-2.5 pr-10 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white cursor-pointer"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="admin-setup-confirm" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
+                    Confirm Password
+                  </label>
+                  <input
+                    id="admin-setup-confirm"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    required
+                    minLength={8}
+                    value={setupConfirmPassword}
+                    onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isSettingUp}
+                  className="w-full py-3.5 bg-[#055c38] hover:bg-[#044a2d] disabled:bg-neutral-700 text-white font-heading font-bold uppercase tracking-wider text-sm rounded-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  {isSettingUp ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Setting Up...</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Claim Admin &amp; Sign In</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            </>
+          ) : (
+            <>
+              {loginError && (
+                <div className="p-3 rounded-md bg-red-950/70 border border-red-700/60 text-red-200 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{loginError}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleLogin} className="space-y-4">
+                <div>
+                  <label htmlFor="admin-username" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
+                    Username
+                  </label>
+                  <input
+                    id="admin-username"
+                    type="text"
+                    autoComplete="username"
+                    required
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="Enter username"
+                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="admin-password" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="admin-password"
+                      type={showPassword ? 'text' : 'password'}
+                      autoComplete="current-password"
+                      required
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Enter password"
+                      className="w-full px-3.5 py-2.5 pr-10 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white cursor-pointer"
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoggingIn}
+                  className="w-full py-3.5 bg-[#055c38] hover:bg-[#044a2d] disabled:bg-neutral-700 text-white font-heading font-bold uppercase tracking-wider text-sm rounded-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  {isLoggingIn ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Signing In...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Lock className="w-4 h-4" />
+                      <span>Sign In</span>
+                    </>
+                  )}
+                </button>
+              </form>
+            </>
+          )}
 
           <div className="pt-2 text-center">
             <button
@@ -924,9 +1067,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
               {
                 label: 'Admin Credentials',
                 ok: dashboard.system.adminConfigured,
-                detail: dashboard.system.adminConfigured
-                  ? 'Configured via server secrets'
-                  : 'Set ADMIN_PASSWORD in Settings → Secrets',
+                detail:
+                  dashboard.system.adminAuthSource === 'env'
+                    ? 'Configured via server secrets'
+                    : dashboard.system.adminAuthSource === 'claimed'
+                    ? 'Claimed via first-run setup (add ADMIN_PASSWORD in Secrets to persist across restarts)'
+                    : 'Set up on /admin or add ADMIN_PASSWORD in Settings → Secrets',
               },
               {
                 label: 'Flutterwave Server API',
