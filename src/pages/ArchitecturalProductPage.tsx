@@ -804,7 +804,7 @@ export const ArchitecturalProductPage: React.FC<ArchitecturalProductPageProps> =
             <div className="grid grid-cols-3 gap-3 text-center text-xs text-neutral-600 border-y border-neutral-200 py-3.5">
               <div className="flex flex-col items-center gap-1">
                 <Truck className="w-4 h-4 text-emerald-700" />
-                <span className="font-semibold text-neutral-900">Free Shipping</span>
+                <span className="font-semibold text-neutral-900">Worldwide Shipping</span>
                 <span className="text-[11px] text-neutral-500">On all items</span>
               </div>
               <div className="flex flex-col items-center gap-1">
@@ -1056,7 +1056,7 @@ export const ArchitecturalProductPage: React.FC<ArchitecturalProductPageProps> =
                 {selectedFinish.shortLabel} · {width}×{length} {unit}
               </div>
               <div className="text-xs text-neutral-600 tabular-nums">
-                {quantity} sheet{quantity > 1 ? 's' : ''} · {formatMoney(pricing.totalPrice)} · Free
+                {quantity} sheet{quantity > 1 ? 's' : ''} · {formatMoney(pricing.totalPrice)} · Worldwide
                 Shipping
               </div>
             </div>

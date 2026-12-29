@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ShoppingBag, Search, Globe, Menu, X, ChevronDown } from 'lucide-react';
+import { ShoppingBag, Search, Globe, Menu, X, ChevronDown, ShieldCheck } from 'lucide-react';
 import { Country, PageRoute } from '../types';
 import { BRAND_LOGO_URL, BRAND_LOGO_FALLBACK_URL } from '../data/siteData';
 
@@ -38,7 +38,7 @@ export const Header: React.FC<HeaderProps> = ({
         className="bg-black text-white text-[11px] sm:text-xs font-semibold tracking-wider py-2 px-4 text-center uppercase"
       >
         <span className="inline-block">
-          WORLDWIDE SHIPPING | OVER 50% OFF YOUR FIRST ORDER | SALE ENDING IN 24 HOURS
+          WORLDWIDE SHIPPING | OVER 20% OFF YOUR FIRST ORDER
         </span>
       </div>
 
@@ -92,7 +92,7 @@ export const Header: React.FC<HeaderProps> = ({
           </div>
 
           {/* Desktop Navigation Links */}
-          <nav className="hidden lg:flex items-center space-x-7 text-[14px] font-medium tracking-wide">
+          <nav className="hidden lg:flex items-center space-x-6 text-[14px] font-medium tracking-wide">
             <button
               onClick={() => handleNavClick('/')}
               className={`cursor-pointer py-1 transition-colors whitespace-nowrap shrink-0 ${
@@ -136,6 +136,30 @@ export const Header: React.FC<HeaderProps> = ({
               id="nav-link-contact"
             >
               Contact Us
+            </button>
+            <button
+              onClick={() => handleNavClick('/track')}
+              className={`cursor-pointer py-1 transition-colors whitespace-nowrap shrink-0 ${
+                currentRoute === '/track' 
+                  ? 'text-[#b20000] font-bold border-b-2 border-[#b20000]' 
+                  : 'text-neutral-800 hover:text-[#b20000]'
+              }`}
+              id="nav-link-track"
+            >
+              Track Order
+            </button>
+
+            <button
+              onClick={() => handleNavClick('/admin')}
+              className={`cursor-pointer py-1 transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                currentRoute === '/admin' 
+                  ? 'text-[#b20000] font-bold border-b-2 border-[#b20000]' 
+                  : 'text-neutral-600 hover:text-[#b20000]'
+              }`}
+              id="nav-link-admin"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>Admin</span>
             </button>
           </nav>
 
@@ -262,6 +286,26 @@ export const Header: React.FC<HeaderProps> = ({
                 }`}
               >
                 Contact Us
+              </button>
+              <button
+                id="mobile-nav-link-track"
+                onClick={() => handleNavClick('/track')}
+                className={`block w-full text-left py-2 px-3 rounded-md transition-colors ${
+                  currentRoute === '/track' ? 'bg-neutral-100 font-bold text-[#b20000]' : 'text-neutral-800 hover:bg-neutral-50'
+                }`}
+              >
+                Track Order
+              </button>
+
+              <button
+                id="mobile-nav-link-admin"
+                onClick={() => handleNavClick('/admin')}
+                className={`w-full flex items-center gap-2 text-left py-2 px-3 rounded-md transition-colors ${
+                  currentRoute === '/admin' ? 'bg-neutral-100 font-bold text-[#b20000]' : 'text-neutral-800 hover:bg-neutral-50'
+                }`}
+              >
+                <ShieldCheck className="w-4 h-4 text-neutral-500" />
+                <span>Admin Panel Login</span>
               </button>
             </div>
 

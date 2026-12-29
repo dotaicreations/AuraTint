@@ -437,7 +437,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate, currentCountry }
               <h4 className="font-heading text-sm font-bold uppercase tracking-wider">
                 Worldwide Shipping
               </h4>
-              <p className="text-xs text-neutral-400 mt-1">Free express tracked delivery</p>
+              <p className="text-xs text-neutral-400 mt-1">Express tracked delivery</p>
             </div>
 
             <div className="flex flex-col items-center p-4">

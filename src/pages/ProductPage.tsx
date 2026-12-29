@@ -10,6 +10,7 @@ import {
   getTierForQuantity, getTieredUnitPrice, SHIPPING_PROTECTION_PRICE 
 } from '../data/siteData';
 
+
 interface ProductPageProps {
   onAddToCart: (quantity: number, customUnitPrice?: number) => void;
   onNavigate: (route: PageRoute) => void;
@@ -41,6 +42,8 @@ export const ProductPage: React.FC<ProductPageProps> = ({
   // Contact form submission state
   const [contactSubmitted, setContactSubmitted] = useState(false);
   const [contactForm, setContactForm] = useState({ name: '', email: '', phone: '', comment: '' });
+  const [isSendingContact, setIsSendingContact] = useState(false);
+  const [contactError, setContactError] = useState<string | null>(null);
 
   // Monitor scroll for Sticky ATC Bar
   useEffect(() => {
@@ -69,10 +72,34 @@ export const ProductPage: React.FC<ProductPageProps> = ({
     }, 2000);
   };
 
-  const handleContactSubmit = (e: React.FormEvent) => {
+  const handleContactSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setContactSubmitted(true);
-    setContactForm({ name: '', email: '', phone: '', comment: '' });
+    setContactError(null);
+    setIsSendingContact(true);
+    try {
+      const res = await fetch('/api/inquiries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'fitment',
+          name: contactForm.name.trim(),
+          email: contactForm.email.trim(),
+          vehicle: contactForm.phone.trim(),
+          message: contactForm.comment.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setContactError(data.error || 'Unable to send your message. Please try again.');
+        return;
+      }
+      setContactSubmitted(true);
+      setContactForm({ name: '', email: '', phone: '', comment: '' });
+    } catch {
+      setContactError('Network error while sending your message. Please try again.');
+    } finally {
+      setIsSendingContact(false);
+    }
   };
 
   return (
@@ -417,7 +444,7 @@ export const ProductPage: React.FC<ProductPageProps> = ({
               </div>
               <div className="flex flex-col items-center gap-1">
                 <Truck className="w-4 h-4 text-emerald-700" />
-                <span className="font-semibold text-[11px]">Free Shipping</span>
+                <span className="font-semibold text-[11px]">Worldwide Shipping</span>
               </div>
               <div className="flex flex-col items-center gap-1">
                 <Zap className="w-4 h-4 text-emerald-700" />
@@ -491,7 +518,7 @@ export const ProductPage: React.FC<ProductPageProps> = ({
               {openShipping && (
                 <div className="pb-4 text-xs sm:text-sm text-neutral-600 space-y-2 leading-relaxed">
                   <p>
-                    We offer <strong>Free Worldwide Shipping</strong> on all orders!
+                    We offer <strong>Worldwide Shipping</strong> on all orders!
                   </p>
                   <p>
                     Please allow <strong>1-3 Business Days</strong> for processing and packaging. After dispatch, the estimated Arrival Time is <strong>7-12 Business Days</strong> with full tracking provided.
@@ -833,7 +860,7 @@ export const ProductPage: React.FC<ProductPageProps> = ({
           <div className="p-6 bg-emerald-50 border border-emerald-200 rounded-lg text-center space-y-2">
             <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
             <h4 className="font-heading text-lg font-bold text-emerald-900 uppercase">Message Sent!</h4>
-            <p className="text-xs text-emerald-700">Thank you for reaching out. We will get back to you shortly at support@auratintco.com.</p>
+            <p className="text-xs text-emerald-700">Thank you for reaching out. Your fitment inquiry has been sent to auratint.com@gmail.com and our team will get back to you shortly.</p>
           </div>
         ) : (
           <form onSubmit={handleContactSubmit} className="space-y-4 bg-white p-6 sm:p-8 rounded-lg border border-neutral-200 shadow-xs">
@@ -885,16 +912,25 @@ export const ProductPage: React.FC<ProductPageProps> = ({
               />
             </div>
 
+            {contactError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-sm text-xs text-red-800">
+                {contactError}
+              </div>
+            )}
+
             <button
               type="submit"
-              className="w-full py-3.5 bg-[#121212] hover:bg-neutral-800 text-white font-heading font-semibold uppercase tracking-wider text-sm rounded-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              disabled={isSendingContact}
+              className="w-full py-3.5 bg-[#121212] hover:bg-neutral-800 disabled:bg-neutral-400 text-white font-heading font-semibold uppercase tracking-wider text-sm rounded-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <Send className="w-4 h-4" />
-              <span>Send Message</span>
+              <span>{isSendingContact ? 'Sending...' : 'Send Message'}</span>
             </button>
           </form>
         )}
       </section>
+
+
 
       {/* 10. STICKY ADD TO CART BAR (FLOATING AT BOTTOM ON SCROLL) */}
       {showStickyBar && (

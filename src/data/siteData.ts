@@ -12,8 +12,109 @@ export const BRAND_LOGO_URL =
 export const BRAND_LOGO_FALLBACK_URL =
   '/images/Black_Red_Modern_Automotive_Brand_Logo_1.png';
 
+export const SOCIAL_LINKS = {
+  facebook: 'https://www.facebook.com/share/1K6josd5hJ/?mibextid=wwXIfr',
+  instagram: 'https://www.instagram.com/auratintglobal?bqrl=Y201YmdweTYyMDZk&utm_source=qr',
+} as const;
+
 export const SQ_FT_PER_SQ_M = 10.7639;
 export const FT_PER_M = 3.28084;
+
+export interface CheckoutCurrencyOption {
+  code: string;
+  label: string;
+  symbol: string;
+  usdRate: number;
+}
+
+export const CHECKOUT_CURRENCIES: CheckoutCurrencyOption[] = [
+  { code: 'AED', label: 'AED — UAE Dirham', symbol: 'د.إ', usdRate: 3.67 },
+  { code: 'ARS', label: 'ARS — Argentine Peso', symbol: 'ARS$', usdRate: 980 },
+  { code: 'AUD', label: 'AUD — Australian Dollar', symbol: 'A$', usdRate: 1.51 },
+  { code: 'BDT', label: 'BDT — Bangladeshi Taka', symbol: '৳', usdRate: 119.5 },
+  { code: 'BHD', label: 'BHD — Bahraini Dinar', symbol: 'BD', usdRate: 0.38 },
+  { code: 'BRL', label: 'BRL — Brazilian Real', symbol: 'R$', usdRate: 5.75 },
+  { code: 'CAD', label: 'CAD — Canadian Dollar', symbol: 'C$', usdRate: 1.36 },
+  { code: 'CHF', label: 'CHF — Swiss Franc', symbol: 'CHF ', usdRate: 0.88 },
+  { code: 'CLP', label: 'CLP — Chilean Peso', symbol: 'CLP$', usdRate: 950 },
+  { code: 'CNY', label: 'CNY — Chinese Yuan', symbol: '¥', usdRate: 7.25 },
+  { code: 'COP', label: 'COP — Colombian Peso', symbol: 'COL$', usdRate: 4200 },
+  { code: 'CZK', label: 'CZK — Czech Koruna', symbol: 'Kč', usdRate: 23.2 },
+  { code: 'DKK', label: 'DKK — Danish Krone', symbol: 'kr ', usdRate: 6.88 },
+  { code: 'EGP', label: 'EGP — Egyptian Pound', symbol: 'E£', usdRate: 48.5 },
+  { code: 'EUR', label: 'EUR — Euro', symbol: '€', usdRate: 0.92 },
+  { code: 'GBP', label: 'GBP — British Pound', symbol: '£', usdRate: 0.79 },
+  { code: 'GHS', label: 'GHS — Ghanaian Cedi', symbol: 'GH₵', usdRate: 15.2 },
+  { code: 'HKD', label: 'HKD — Hong Kong Dollar', symbol: 'HK$', usdRate: 7.78 },
+  { code: 'HUF', label: 'HUF — Hungarian Forint', symbol: 'Ft', usdRate: 365 },
+  { code: 'IDR', label: 'IDR — Indonesian Rupiah', symbol: 'Rp', usdRate: 15600 },
+  { code: 'ILS', label: 'ILS — Israeli New Shekel', symbol: '₪', usdRate: 3.72 },
+  { code: 'INR', label: 'INR — Indian Rupee', symbol: '₹', usdRate: 84.0 },
+  { code: 'JPY', label: 'JPY — Japanese Yen', symbol: '¥', usdRate: 152 },
+  { code: 'KES', label: 'KES — Kenyan Shilling', symbol: 'KSh', usdRate: 130 },
+  { code: 'KRW', label: 'KRW — South Korean Won', symbol: '₩', usdRate: 1370 },
+  { code: 'KWD', label: 'KWD — Kuwaiti Dinar', symbol: 'KD ', usdRate: 0.31 },
+  { code: 'MAD', label: 'MAD — Moroccan Dirham', symbol: 'MAD ', usdRate: 9.85 },
+  { code: 'MXN', label: 'MXN — Mexican Peso', symbol: 'MX$', usdRate: 19.9 },
+  { code: 'MYR', label: 'MYR — Malaysian Ringgit', symbol: 'RM', usdRate: 4.35 },
+  { code: 'NGN', label: 'NGN — Nigerian Naira', symbol: '₦', usdRate: 1550 },
+  { code: 'NOK', label: 'NOK — Norwegian Krone', symbol: 'kr ', usdRate: 10.9 },
+  { code: 'NZD', label: 'NZD — New Zealand Dollar', symbol: 'NZ$', usdRate: 1.66 },
+  { code: 'PEN', label: 'PEN — Peruvian Sol', symbol: 'S/', usdRate: 3.75 },
+  { code: 'PHP', label: 'PHP — Philippine Peso', symbol: '₱', usdRate: 57.8 },
+  { code: 'PKR', label: 'PKR — Pakistani Rupee', symbol: 'Rs', usdRate: 278 },
+  { code: 'PLN', label: 'PLN — Polish Zloty', symbol: 'zł', usdRate: 3.98 },
+  { code: 'QAR', label: 'QAR — Qatari Riyal', symbol: 'QR ', usdRate: 3.64 },
+  { code: 'RON', label: 'RON — Romanian Leu', symbol: 'lei ', usdRate: 4.58 },
+  { code: 'RWF', label: 'RWF — Rwandan Franc', symbol: 'RF ', usdRate: 1350 },
+  { code: 'SAR', label: 'SAR — Saudi Riyal', symbol: 'SAR ', usdRate: 3.75 },
+  { code: 'SEK', label: 'SEK — Swedish Krona', symbol: 'kr ', usdRate: 10.6 },
+  { code: 'SGD', label: 'SGD — Singapore Dollar', symbol: 'S$', usdRate: 1.34 },
+  { code: 'THB', label: 'THB — Thai Baht', symbol: '฿', usdRate: 33.8 },
+  { code: 'TRY', label: 'TRY — Turkish Lira', symbol: '₺', usdRate: 34.2 },
+  { code: 'TWD', label: 'TWD — New Taiwan Dollar', symbol: 'NT$', usdRate: 32.1 },
+  { code: 'TZS', label: 'TZS — Tanzanian Shilling', symbol: 'TSh', usdRate: 2650 },
+  { code: 'UGX', label: 'UGX — Ugandan Shilling', symbol: 'USh', usdRate: 3680 },
+  { code: 'USD', label: 'USD — US Dollar', symbol: '$', usdRate: 1 },
+  { code: 'VND', label: 'VND — Vietnamese Dong', symbol: '₫', usdRate: 25100 },
+  { code: 'XAF', label: 'XAF — Central African CFA Franc', symbol: 'FCFA ', usdRate: 604 },
+  { code: 'XOF', label: 'XOF — West African CFA Franc', symbol: 'CFA ', usdRate: 604 },
+  { code: 'ZAR', label: 'ZAR — South African Rand', symbol: 'R', usdRate: 18.4 },
+  { code: 'ZMW', label: 'ZMW — Zambian Kwacha', symbol: 'ZK', usdRate: 26.5 },
+];
+
+const ZERO_DECIMAL_CURRENCIES = new Set([
+  'CLP',
+  'HUF',
+  'IDR',
+  'JPY',
+  'KES',
+  'KRW',
+  'NGN',
+  'RWF',
+  'TZS',
+  'UGX',
+  'VND',
+  'XAF',
+  'XOF',
+]);
+
+export function getCheckoutCurrencyMeta(code: string): CheckoutCurrencyOption {
+  return (
+    CHECKOUT_CURRENCIES.find((c) => c.code === code) ||
+    CHECKOUT_CURRENCIES.find((c) => c.code === 'NGN')!
+  );
+}
+
+export function formatCheckoutMoney(amount: number, symbol: string, code: string): string {
+  const isZeroDec = ZERO_DECIMAL_CURRENCIES.has(code);
+  const formatted = amount.toLocaleString('en-US', {
+    minimumFractionDigits: isZeroDec ? 0 : 2,
+    maximumFractionDigits: isZeroDec ? 0 : 2,
+  });
+  return `${symbol}${formatted}`;
+}
+
 
 export const architecturalFinishes: ArchitecturalFinish[] = [
   {

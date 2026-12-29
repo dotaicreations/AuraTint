@@ -125,7 +125,7 @@ export const CartPage: React.FC<CartPageProps> = ({
                           <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-100/90 border border-emerald-300 px-2 py-0.5 rounded-xs uppercase tracking-wide">
                               <Truck className="w-3 h-3 text-emerald-700 shrink-0" />
-                              <span>Free Shipping on All Items</span>
+                              <span>Worldwide Shipping</span>
                             </span>
                             {(item.customSheet
                               ? item.tierDiscountPercent ?? 0
@@ -267,7 +267,7 @@ export const CartPage: React.FC<CartPageProps> = ({
                   </div>
                   <div className="flex justify-between pt-2">
                     <span className="text-neutral-600">Shipping</span>
-                    <span className="font-semibold text-emerald-700">FREE Worldwide</span>
+                    <span className="font-semibold text-neutral-800">Worldwide</span>
                   </div>
                   <div className="flex justify-between pt-2">
                     <span className="text-neutral-600">Shipping Protection</span>
@@ -282,7 +282,7 @@ export const CartPage: React.FC<CartPageProps> = ({
                 </div>
 
                 <p className="text-xs text-neutral-500">
-                  Taxes included. Discounts and free express worldwide shipping included.
+                  Taxes included. Discounts and express worldwide shipping available.
                 </p>
 
                 <button

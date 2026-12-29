@@ -13,18 +13,29 @@ import { ProductPage } from './pages/ProductPage';
 import { ArchitecturalProductPage, CustomSheetPayload } from './pages/ArchitecturalProductPage';
 import { ContactPage } from './pages/ContactPage';
 import { CartPage } from './pages/CartPage';
+import { CheckoutPage } from './pages/CheckoutPage';
+import { AdminPage } from './pages/AdminPage';
 import { PolicyPage } from './pages/PolicyPage';
+import { TrackOrderPage } from './pages/TrackOrderPage';
+
 
 export default function App() {
   // Current route management with popstate support
   const [currentRoute, setCurrentRoute] = useState<PageRoute>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tx_ref') || params.get('transaction_id')) {
+      return '/checkout';
+    }
     const path = window.location.pathname as PageRoute;
     const validRoutes: PageRoute[] = [
       '/',
       '/products/smarttint-pro-instant-privacy-climate-control',
       '/products/architectural-window-tint-sheets',
       '/pages/contact',
+      '/track',
       '/cart',
+      '/checkout',
+      '/admin',
       '/policies/refund-policy',
       '/policies/privacy-policy',
       '/policies/terms-of-service',
@@ -33,27 +44,20 @@ export default function App() {
     return validRoutes.includes(path) ? path : '/';
   });
 
-  // Cart state
+  // Cart state — always empty until the customer adds an item
   const [cartItems, setCartItems] = useState<CartItem[]>(() => {
     try {
       const saved = localStorage.getItem('auratint_cart');
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((item) => item && item.id !== 'cart-1');
+        }
+      }
     } catch {
       // ignore
     }
-    // Default initial cart item
-    return [
-      {
-        id: 'cart-1',
-        productId: productData.id,
-        title: productData.title,
-        variantTitle: 'Default Title - 5% to 60% PDLC Film + Remote Control',
-        price: productData.price,
-        originalPrice: productData.compareAtPrice,
-        quantity: 1,
-        image: productData.images[0]
-      }
-    ];
+    return [];
   });
 
   // Shipping protection state (persisted)
@@ -107,6 +111,11 @@ export default function App() {
   // Handle browser back / forward buttons
   useEffect(() => {
     const handlePopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('tx_ref') || params.get('transaction_id')) {
+        setCurrentRoute('/checkout');
+        return;
+      }
       const path = window.location.pathname as PageRoute;
       setCurrentRoute(path || '/');
     };
@@ -118,10 +127,25 @@ export default function App() {
   const handleNavigate = (route: PageRoute) => {
     setCurrentRoute(route);
     try {
-      window.history.pushState({}, '', route);
+      // Preserve ?ref= when navigating straight to /track?ref=...
+      if (route !== '/track' || !window.location.search.includes('ref=')) {
+        window.history.pushState({}, '', route);
+      }
     } catch {
       // fallback in restricted iframes
     }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleTrackOrder = (txRef: string) => {
+    const cleanRef = txRef.trim().toUpperCase();
+    try {
+      if (cleanRef) localStorage.setItem('auratint_last_tracking_ref', cleanRef);
+      window.history.pushState({}, '', cleanRef ? `/track?ref=${encodeURIComponent(cleanRef)}` : '/track');
+    } catch {
+      // fallback in restricted iframes
+    }
+    setCurrentRoute('/track');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -286,6 +310,8 @@ export default function App() {
         );
       case '/pages/contact':
         return <ContactPage onNavigate={handleNavigate} />;
+      case '/track':
+        return <TrackOrderPage onNavigate={handleNavigate} />;
       case '/cart':
         return (
           <CartPage
@@ -299,6 +325,18 @@ export default function App() {
             onToggleShippingProtection={setShippingProtection}
           />
         );
+      case '/checkout':
+        return (
+          <CheckoutPage
+            cartItems={cartItems}
+            currentCountry={currentCountry}
+            shippingProtection={shippingProtection}
+            onToggleShippingProtection={setShippingProtection}
+            onClearCart={handleClearCart}
+            onNavigate={handleNavigate}
+          />
+        );
+
       case '/policies/refund-policy':
       case '/policies/privacy-policy':
       case '/policies/terms-of-service':
@@ -318,6 +356,10 @@ export default function App() {
         );
     }
   };
+
+  if (currentRoute === '/admin') {
+    return <AdminPage onNavigate={handleNavigate} />;
+  }
 
   return (
     <div className="min-h-screen flex flex-col font-body bg-white text-[#121212] selection:bg-neutral-900 selection:text-white">
@@ -376,7 +418,7 @@ export default function App() {
         currentCountry={currentCountry}
       />
 
-      {/* Interactive Checkout Modal */}
+      {/* Interactive In-Page Checkout Modal */}
       <CheckoutModal
         isOpen={isCheckoutModalOpen}
         onClose={() => setIsCheckoutModalOpen(false)}
@@ -384,11 +426,18 @@ export default function App() {
         currentCountry={currentCountry}
         shippingProtection={shippingProtection}
         onToggleShippingProtection={setShippingProtection}
+        onClearCart={handleClearCart}
         onOrderSuccess={(orderData) => {
-          setIsCheckoutModalOpen(false);
           setOrderDetails(orderData);
-          setIsCheckoutSuccessOpen(true);
+          try {
+            if (orderData.orderNumber) {
+              localStorage.setItem('auratint_last_tracking_ref', orderData.orderNumber);
+            }
+          } catch {
+            // ignore
+          }
         }}
+        onTrackOrder={handleTrackOrder}
       />
 
       {/* Checkout Success Confirmation Modal */}
@@ -400,6 +449,7 @@ export default function App() {
         shippingProtection={shippingProtection}
         orderDetails={orderDetails}
         onClearCart={handleClearCart}
+        onTrackOrder={handleTrackOrder}
       />
     </div>
   );

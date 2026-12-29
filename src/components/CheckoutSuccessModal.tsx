@@ -1,5 +1,5 @@
-import React from 'react';
-import { CheckCircle, Package, ArrowRight, X, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
+import { CheckCircle, Package, ArrowRight, X, ShieldCheck, Copy, Check, Truck } from 'lucide-react';
 import { Country, CartItem } from '../types';
 import { SHIPPING_PROTECTION_PRICE } from '../data/siteData';
 
@@ -16,6 +16,7 @@ interface CheckoutSuccessModalProps {
     shippingProtection: boolean;
     customerEmail?: string;
   } | null;
+  onTrackOrder?: (orderNumber: string) => void;
 }
 
 export const CheckoutSuccessModal: React.FC<CheckoutSuccessModalProps> = ({
@@ -25,8 +26,10 @@ export const CheckoutSuccessModal: React.FC<CheckoutSuccessModalProps> = ({
   currentCountry,
   shippingProtection = true,
   onClearCart,
-  orderDetails
+  orderDetails,
+  onTrackOrder
 }) => {
+  const [copied, setCopied] = useState(false);
   if (!isOpen) return null;
 
   const orderNumber = orderDetails?.orderNumber || ("AT-" + Math.floor(100000 + Math.random() * 900000));
@@ -75,17 +78,31 @@ export const CheckoutSuccessModal: React.FC<CheckoutSuccessModalProps> = ({
         )}
 
         <div className="bg-neutral-50 rounded-md p-4 border border-neutral-200 text-left text-xs text-neutral-700 space-y-2 mb-6">
-          <div className="flex justify-between border-b border-neutral-200 pb-2 font-medium">
-            <span>Order Number:</span>
-            <span className="font-mono font-bold text-neutral-900">{orderNumber}</span>
+          <div className="flex items-center justify-between border-b border-neutral-200 pb-2 font-medium gap-2">
+            <span>Tracking Reference:</span>
+            <div className="flex items-center gap-1.5">
+              <span className="font-mono font-bold text-neutral-900">{orderNumber}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(orderNumber).catch(() => {});
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 2000);
+                }}
+                className="p-1 text-neutral-500 hover:text-neutral-900 cursor-pointer"
+                title="Copy tracking reference"
+              >
+                {copied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
           </div>
           <div className="flex justify-between">
             <span>Estimated Delivery:</span>
-            <span className="font-semibold text-emerald-700">7-12 Business Days (Free Express)</span>
+            <span className="font-semibold text-emerald-700">Express Worldwide</span>
           </div>
           <div className="flex justify-between">
             <span>Shipping:</span>
-            <span className="font-semibold text-emerald-700">FREE Express (Free on All Items)</span>
+            <span className="font-semibold text-neutral-800">Worldwide Express</span>
           </div>
           <div className="flex justify-between">
             <span>Shipping To:</span>
@@ -108,13 +125,34 @@ export const CheckoutSuccessModal: React.FC<CheckoutSuccessModalProps> = ({
           <span>Tracking details will update once your parcel is dispatched.</span>
         </div>
 
-        <button
-          onClick={handleFinish}
-          className="w-full py-3.5 bg-[#121212] hover:bg-neutral-800 text-white font-heading font-semibold uppercase tracking-wider text-sm rounded-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
-        >
-          <span>Continue Shopping</span>
-          <ArrowRight className="w-4 h-4" />
-        </button>
+        <div className="flex flex-col sm:flex-row gap-2.5">
+          {onTrackOrder && (
+            <button
+              type="button"
+              onClick={() => {
+                try {
+                  localStorage.setItem('auratint_last_tracking_ref', orderNumber);
+                } catch {
+                  // ignore
+                }
+                onClearCart();
+                onClose();
+                onTrackOrder(orderNumber);
+              }}
+              className="flex-1 py-3.5 bg-[#055c38] hover:bg-[#044a2d] text-white font-heading font-semibold uppercase tracking-wider text-sm rounded-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Truck className="w-4 h-4" />
+              <span>Track Package</span>
+            </button>
+          )}
+          <button
+            onClick={handleFinish}
+            className="flex-1 py-3.5 bg-[#121212] hover:bg-neutral-800 text-white font-heading font-semibold uppercase tracking-wider text-sm rounded-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <span>Continue Shopping</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </div>
   );

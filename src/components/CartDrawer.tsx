@@ -83,10 +83,10 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
             </button>
           </div>
 
-          {/* Free Shipping Notice */}
+          {/* Worldwide Shipping Notice */}
           <div className="bg-emerald-50 px-6 py-3 border-b border-emerald-100 flex items-center gap-2 text-xs text-emerald-800 font-medium">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Congratulations! You've qualified for <strong>Free Worldwide Express Shipping</strong></span>
+            <span>Tracked <strong>Worldwide Express Shipping</strong></span>
           </div>
 
           {/* Tier Volume Discount Alert */}
@@ -146,7 +146,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     <div className="mt-1 flex flex-wrap items-center gap-1.5">
                       <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-100/90 border border-emerald-300 px-1.5 py-0.2 rounded-xs uppercase tracking-wide">
                         <Truck className="w-2.5 h-2.5 text-emerald-700 shrink-0" />
-                        <span>Free Shipping on All Items</span>
+                        <span>Worldwide Shipping</span>
                       </span>
                       {item.customSheet && (item.tierDiscountPercent ?? 0) > 0 && (
                         <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded-xs">
@@ -283,7 +283,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                 </div>
                 <div className="flex justify-between items-center">
                   <span>Shipping</span>
-                  <span className="font-semibold text-emerald-700">FREE Express</span>
+                  <span className="font-semibold text-neutral-800">Worldwide Express</span>
                 </div>
                 <div className="flex justify-between items-center">
                   <span>Shipping Protection</span>
@@ -298,7 +298,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   </span>
                 </div>
                 <p className="text-[10px] text-neutral-500 pt-0.5">
-                  Taxes included. Discounts and free express worldwide shipping included.
+                  Taxes included. Discounts and express worldwide shipping available.
                 </p>
               </div>
 
@@ -317,7 +317,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                 <span>•</span>
                 <span>✓ SSL 256-bit Encryption</span>
                 <span>•</span>
-                <span>✓ Free Shipping</span>
+                <span>✓ Worldwide Shipping</span>
               </div>
             </div>
           )}

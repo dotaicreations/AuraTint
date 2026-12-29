@@ -105,13 +105,126 @@ export interface FAQItem {
   answer: string;
 }
 
+export type PaymentOrderStatus = 'pending' | 'successful' | 'failed' | 'cancelled';
+
+export interface PublicOrderSummary {
+  txRef: string;
+  amount: number;
+  currency: string;
+  status: PaymentOrderStatus;
+  flwTransactionId?: string;
+  shippingProtection: boolean;
+  customerName: string;
+  customerEmail: string;
+  itemCount: number;
+  items: Array<{
+    title: string;
+    variantTitle: string;
+    quantity: number;
+  }>;
+  createdAt: string;
+  updatedAt: string;
+  verifiedAt?: string;
+  mismatchWarning?: string;
+}
+
+export interface FlutterwaveConfigStatus {
+  configured: boolean;
+  env: 'sandbox' | 'live';
+  encryptionConfigured: boolean;
+  webhookConfigured: boolean;
+  inlineConfigured?: boolean;
+  publicKey?: string | null;
+  missingKeys: string[];
+  supportedCurrencies: string[];
+}
+
+export interface BankTransferInstructions {
+  bankName?: string;
+  accountNumber?: string;
+  accountName?: string;
+  amount?: number;
+  currency?: string;
+  reference: string;
+  expiresAt?: string;
+  note?: string;
+}
+
+export interface FlutterwaveInitResponse {
+  tx_ref: string;
+  status: PaymentOrderStatus;
+  redirectUrl: string | null;
+  flwChargeId?: string;
+  amount: number;
+  currency: string;
+  returnUrl: string;
+  publicKey?: string | null;
+  inlineConfigured?: boolean;
+  transferDetails?: BankTransferInstructions | null;
+  order: PublicOrderSummary;
+}
+
+export interface FlutterwaveVerifyResponse {
+  status: PaymentOrderStatus;
+  tx_ref?: string;
+  transaction_id?: string;
+  amount?: number;
+  currency?: string;
+  paymentType?: string;
+  mismatchWarning?: string;
+  order: PublicOrderSummary | null;
+}
+
+export interface TrackingMilestone {
+  id: string;
+  title: string;
+  description: string;
+  location: string;
+  timestamp?: string;
+  state: 'completed' | 'current' | 'upcoming' | 'inactive';
+}
+
+export interface ShippingEstimate {
+  zoneLabel: string;
+  serviceLevel: string;
+  minBusinessDays: number;
+  maxBusinessDays: number;
+  estimatedDeliveryStart: string;
+  estimatedDeliveryEnd: string;
+  estimatedWindowText: string;
+}
+
+export interface OrderTrackingResponse {
+  txRef: string;
+  status: PaymentOrderStatus;
+  destination: {
+    city?: string;
+    country: string;
+  };
+  itemCount: number;
+  items: Array<{
+    title: string;
+    variantTitle: string;
+    quantity: number;
+  }>;
+  shippingProtection: boolean;
+  createdAt: string;
+  verifiedAt?: string;
+  shipping: ShippingEstimate;
+  timeline: TrackingMilestone[];
+}
+
 export type PageRoute = 
   | '/'
   | '/products/smarttint-pro-instant-privacy-climate-control'
   | '/products/architectural-window-tint-sheets'
   | '/pages/contact'
+  | '/track'
   | '/cart'
+  | '/checkout'
+  | '/admin'
   | '/policies/refund-policy'
   | '/policies/privacy-policy'
   | '/policies/terms-of-service'
   | '/policies/contact-information';
+
