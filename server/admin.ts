@@ -19,7 +19,6 @@ interface ClaimedAdminCredential {
   claimedAt: number;
 }
 
-const sessions = new Map<string, AdminSession>();
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 let claimedAdmin: ClaimedAdminCredential | null = null;
 
@@ -171,48 +170,137 @@ export function verifyAdminCredentials(inputUsername: string, inputPassword: str
   return { ok: false, configured: true };
 }
 
+interface AdminSessionPayload {
+  u: string;
+  iat: number;
+  exp: number;
+  jti: string;
+}
+
+const revokedJtis = new Map<string, number>();
+const ephemeralSigningKey = crypto.randomBytes(32);
+
+function getSessionSigningKey(): Buffer {
+  const explicitSecret = (process.env.ADMIN_SESSION_SECRET || '').trim();
+  if (explicitSecret) {
+    return crypto.createHash('sha256').update(explicitSecret, 'utf8').digest();
+  }
+  const envPassword = (process.env.ADMIN_PASSWORD || '').trim();
+  if (envPassword) {
+    // Derive a stable signing key across Vercel serverless instances without extra env vars;
+    // changing ADMIN_PASSWORD automatically invalidates previously issued tokens.
+    return crypto
+      .createHmac('sha256', envPassword)
+      .update('auratint-admin-session-v1', 'utf8')
+      .digest();
+  }
+  return ephemeralSigningKey;
+}
+
+function signSessionPayload(payload: AdminSessionPayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(encoded, 'utf8')
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySignedToken(token: string): AdminSessionPayload | null {
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0 || dotIdx !== token.lastIndexOf('.')) return null;
+
+  const encoded = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSigningKey())
+    .update(encoded, 'utf8')
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+    return null;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const payload = parsed as Partial<AdminSessionPayload>;
+  if (
+    typeof payload.u !== 'string' ||
+    !payload.u ||
+    typeof payload.iat !== 'number' ||
+    typeof payload.exp !== 'number' ||
+    typeof payload.jti !== 'string' ||
+    !payload.jti
+  ) {
+    return null;
+  }
+
+  if (Date.now() > payload.exp) return null;
+  if (revokedJtis.has(payload.jti)) return null;
+
+  return payload as AdminSessionPayload;
+}
+
 export function createAdminSession(username: string): AdminSession {
-  // Prune expired sessions opportunistically
   const now = Date.now();
-  for (const [key, sess] of sessions.entries()) {
-    if (now > sess.expiresAt) {
-      sessions.delete(key);
+  // Prune expired revocation entries opportunistically
+  for (const [jti, exp] of revokedJtis.entries()) {
+    if (now > exp) {
+      revokedJtis.delete(jti);
     }
   }
-  const token = crypto.randomBytes(32).toString('hex');
-  const session: AdminSession = {
-    token,
-    username,
-    createdAt: now,
-    expiresAt: now + SESSION_TTL_MS,
+  const payload: AdminSessionPayload = {
+    u: username,
+    iat: now,
+    exp: now + SESSION_TTL_MS,
+    jti: crypto.randomBytes(16).toString('hex'),
   };
-  sessions.set(token, session);
-  return session;
+  const token = signSessionPayload(payload);
+  return {
+    token,
+    username: payload.u,
+    createdAt: payload.iat,
+    expiresAt: payload.exp,
+  };
 }
 
 export function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
   if (typeof header !== 'string') return null;
-  const match = header.match(/^Bearer\s+([a-fA-F0-9]{32,128})$/);
+  const match = header.match(/^Bearer\s+([A-Za-z0-9_-]{16,512}\.[A-Za-z0-9_-]{40,128})$/);
   return match ? match[1] : null;
 }
 
 export function getActiveSession(req: Request): AdminSession | null {
   const token = extractBearerToken(req);
   if (!token) return null;
-  const session = sessions.get(token);
-  if (!session) return null;
-  if (Date.now() > session.expiresAt) {
-    sessions.delete(token);
-    return null;
-  }
-  return session;
+  const payload = verifySignedToken(token);
+  if (!payload) return null;
+  return {
+    token,
+    username: payload.u,
+    createdAt: payload.iat,
+    expiresAt: payload.exp,
+  };
 }
 
 export function destroyAdminSession(req: Request): boolean {
   const token = extractBearerToken(req);
   if (!token) return false;
-  return sessions.delete(token);
+  const payload = verifySignedToken(token);
+  if (!payload) return false;
+  revokedJtis.set(payload.jti, payload.exp);
+  return true;
 }
 
 export function requireAdmin(req: Request, res: Response, next: NextFunction) {
