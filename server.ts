@@ -689,6 +689,7 @@ async function startServer() {
     if (!check.configured) {
       return res.status(503).json({
         error: 'Admin password has not been set up yet. Complete the first-run setup form above or add ADMIN_PASSWORD in Settings → Secrets.',
+        setupRequired: true,
       });
     }
 

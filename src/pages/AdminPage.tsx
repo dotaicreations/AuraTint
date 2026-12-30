@@ -125,6 +125,44 @@ function formatDateTime(iso: string): string {
   }
 }
 
+async function parseApiResponse(res: Response): Promise<{
+  data: Record<string, unknown>;
+  isJson: boolean;
+}> {
+  const rawText = await res.text().catch(() => '');
+  if (!rawText) return { data: {}, isJson: false };
+  try {
+    const parsed = JSON.parse(rawText);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { data: parsed as Record<string, unknown>, isJson: true };
+    }
+    return { data: {}, isJson: false };
+  } catch {
+    return { data: {}, isJson: false };
+  }
+}
+
+function formatAuthFailure(
+  action: 'sign in' | 'complete admin setup',
+  status: number,
+  statusText: string,
+  data: Record<string, unknown>
+): string {
+  if (typeof data.error === 'string' && data.error.trim()) {
+    return data.error;
+  }
+  if (status === 404 || status === 405) {
+    return `Admin API endpoint is unavailable here (HTTP ${status}). Make sure this app is running with its Node/Express backend.`;
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return `The server is temporarily unavailable (HTTP ${status}). Please wait a moment and try again.`;
+  }
+  if (status === 401 || status === 403) {
+    return `Access denied by server (HTTP ${status}). Double-check your username and password or refresh the page.`;
+  }
+  return `Unable to ${action} (HTTP ${status}${statusText ? ` ${statusText}` : ''}). Please refresh and try again.`;
+}
+
 export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
   // Hold the admin bearer token in React memory only (never in localStorage or sessionStorage).
   const [token, setToken] = useState<string | null>(null);
@@ -143,6 +181,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [retryCountdown, setRetryCountdown] = useState<number>(0);
+  const [apiStatusError, setApiStatusError] = useState<string | null>(null);
 
   const [setupUsername, setSetupUsername] = useState('AuraTint');
   const [setupPassword, setSetupPassword] = useState('');
@@ -202,6 +241,32 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     }
   }, []);
 
+  const checkAdminStatus = useCallback(async () => {
+    setApiStatusError(null);
+    try {
+      const res = await fetch('/api/admin/status', {
+        headers: { Accept: 'application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const { data, isJson } = await parseApiResponse(res);
+      if (!res.ok || !isJson) {
+        setApiStatusError(
+          !res.ok
+            ? formatAuthFailure('sign in', res.status, res.statusText, data)
+            : 'The admin status endpoint did not return JSON. Make sure you are accessing the live backend server.'
+        );
+        return;
+      }
+      setSetupRequired(Boolean(data.setupRequired));
+      if (data.setupRequired && typeof data.defaultUsername === 'string' && data.defaultUsername) {
+        setSetupUsername(data.defaultUsername);
+      }
+    } catch {
+      setApiStatusError('Could not reach the admin server. Check your connection or wait for the server to finish restarting.');
+    }
+  }, []);
+
   // Check admin setup/configuration state once on mount and clear any legacy stored token.
   useEffect(() => {
     try {
@@ -212,32 +277,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     }
 
     let cancelled = false;
-    fetch('/api/admin/status')
-      .then((res) => res.json())
-      .then(
-        (data: {
-          configured: boolean;
-          setupRequired?: boolean;
-          defaultUsername?: string;
-        }) => {
-          if (cancelled) return;
-          setSetupRequired(Boolean(data.setupRequired));
-          if (data.setupRequired && data.defaultUsername) {
-            setSetupUsername(data.defaultUsername);
-          }
-        }
-      )
-      .catch(() => {
-        // non-fatal
-      })
-      .finally(() => {
-        if (!cancelled) setAuthReady(true);
-      });
+    checkAdminStatus().finally(() => {
+      if (!cancelled) setAuthReady(true);
+    });
 
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [checkAdminStatus]);
 
   // Real-time countdown when login/setup hits rate limiting.
   useEffect(() => {
@@ -315,29 +362,38 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     try {
       const res = await fetch('/api/admin/setup', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        credentials: 'same-origin',
         body: JSON.stringify({
           username: effectiveUsername,
           password: effectivePassword,
           confirmPassword: effectiveConfirm,
         }),
       });
-      const data = await res.json().catch(() => ({}));
+      const { data, isJson } = await parseApiResponse(res);
       if (!res.ok) {
         if (res.status === 429 && typeof data.retryAfterSec === 'number') {
           setRetryCountdown(Math.max(1, Math.ceil(data.retryAfterSec)));
         }
-        setSetupError(data.error || 'Could not complete admin setup.');
+        setSetupError(formatAuthFailure('complete admin setup', res.status, res.statusText, data));
         if (res.status === 409) {
           setSetupRequired(false);
         }
         return;
       }
+      if (!isJson || typeof data.token !== 'string' || !data.token) {
+        setSetupError('Unexpected response from server during setup. Make sure the backend server is running.');
+        return;
+      }
       setRetryCountdown(0);
+      setApiStatusError(null);
       setSetupPassword('');
       setSetupConfirmPassword('');
       setSetupRequired(false);
-      setAdminUsername(data.username || effectiveUsername);
+      setAdminUsername(typeof data.username === 'string' ? data.username : effectiveUsername);
       saveToken(data.token);
       await fetchDashboard(data.token);
     } catch {
@@ -371,37 +427,64 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     setLoginError(null);
     setIsLoggingIn(true);
     try {
-      const res = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: effectiveUsername,
-          password: effectivePassword,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
+      const attemptLogin = () =>
+        fetch('/api/admin/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            username: effectiveUsername,
+            password: effectivePassword,
+          }),
+        });
+
+      let res = await attemptLogin();
+      let { data, isJson } = await parseApiResponse(res);
+
+      // Retry once if a transient gateway/restart error occurs.
+      if (
+        (res.status === 502 || res.status === 503 || res.status === 504) &&
+        data.setupRequired !== true
+      ) {
+        await new Promise((resolve) => window.setTimeout(resolve, 800));
+        res = await attemptLogin();
+        ({ data, isJson } = await parseApiResponse(res));
+      }
+
       if (!res.ok) {
-        if (res.status === 503) {
+        if (res.status === 503 && data.setupRequired === true) {
           setSetupRequired(true);
         }
         if (res.status === 429 && typeof data.retryAfterSec === 'number') {
           setRetryCountdown(Math.max(1, Math.ceil(data.retryAfterSec)));
         }
-        setLoginError(data.error || 'Unable to sign in.');
+        setLoginError(formatAuthFailure('sign in', res.status, res.statusText, data));
         window.requestAnimationFrame(() => {
           loginPasswordRef.current?.focus();
           loginPasswordRef.current?.select();
         });
         return;
       }
+
+      if (!isJson || typeof data.token !== 'string' || !data.token) {
+        setLoginError(
+          'The login endpoint returned an unexpected response instead of JSON. Make sure you are accessing the live backend server.'
+        );
+        return;
+      }
+
       setRetryCountdown(0);
+      setApiStatusError(null);
       setLoginPassword('');
       setLoginTouched({ username: false, password: false });
-      setAdminUsername(data.username || effectiveUsername);
+      setAdminUsername(typeof data.username === 'string' ? data.username : effectiveUsername);
       saveToken(data.token);
       await fetchDashboard(data.token);
     } catch {
-      setLoginError('Network error while signing in. Please try again.');
+      setLoginError('Network error while signing in. Check your connection and try again.');
     } finally {
       setIsLoggingIn(false);
     }
@@ -538,6 +621,22 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
               </p>
             </div>
           </div>
+
+          {apiStatusError && !loginError && !setupError && (
+            <div className="p-3 rounded-md bg-amber-950/70 border border-amber-700/60 text-amber-200 text-xs flex items-start justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>{apiStatusError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void checkAdminStatus()}
+                className="shrink-0 underline hover:text-white cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
 
           {setupRequired ? (
             <>
