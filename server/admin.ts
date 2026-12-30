@@ -151,8 +151,9 @@ export function verifyAdminCredentials(inputUsername: string, inputPassword: str
   const normalizedInputUser = inputUsername.trim().toLowerCase();
   if (cfg.envPasswordConfigured) {
     // Configured environment secrets always override any claimed fallback hash.
+    // envPassword is read trimmed from process.env, so normalize accidental outer whitespace on input too.
     const userOk = timingSafeEqualString(normalizedInputUser, cfg.envUsername.toLowerCase());
-    const passOk = timingSafeEqualString(inputPassword, cfg.envPassword);
+    const passOk = timingSafeEqualString(inputPassword.trim(), cfg.envPassword);
     if (userOk && passOk) {
       return { ok: true, configured: true, username: cfg.envUsername };
     }

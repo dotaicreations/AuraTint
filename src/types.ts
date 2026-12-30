@@ -130,6 +130,10 @@ export interface PublicOrderSummary {
 
 export interface FlutterwaveConfigStatus {
   configured: boolean;
+  authMode?: 'v4-oauth2';
+  webhookSignatureMode?: 'v4-hmac';
+  webhookUrl?: string;
+  apiBaseUrl?: string;
   env: 'sandbox' | 'live';
   encryptionConfigured: boolean;
   webhookConfigured: boolean;

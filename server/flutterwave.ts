@@ -46,11 +46,14 @@ export interface OrderRecord {
   updatedAt: string;
   verifiedAt?: string;
   webhookEvents: Array<{
+    eventId: string;
     eventType: string;
     receivedAt: string;
     status: string;
-    signatureType: 'v4-hmac' | 'v3-verif-hash';
+    signatureType: 'v4-hmac';
+    verifiedViaApi: boolean;
   }>;
+  sentNotifications?: string[];
   mismatchWarning?: string;
 }
 
@@ -110,6 +113,21 @@ export const ALLOWED_CURRENCIES = new Set([
   'ZMW',
 ]);
 
+// Currencies charged in whole units to prevent decimal validation/mismatch errors (e.g., NGN 154922.50 -> 154923)
+const WHOLE_UNIT_CURRENCIES = new Set([
+  'CLP',
+  'HUF',
+  'JPY',
+  'KRW',
+  'NGN',
+  'RWF',
+  'TZS',
+  'UGX',
+  'VND',
+  'XAF',
+  'XOF',
+]);
+
 const ALLOWED_FLW_HOSTS = [
   'flutterwave.com',
   'checkout.flutterwave.com',
@@ -124,6 +142,12 @@ const ALLOWED_FLW_HOSTS = [
 const TOKEN_ENDPOINT =
   'https://idp.flutterwave.com/realms/flutterwave/protocol/openid-connect/token';
 
+export const DEFAULT_PRODUCTION_WEBHOOK_URL =
+  'https://auratint.vercel.app/api/webhooks/flutterwave';
+
+const ALPHANUMERIC_KEY_RE = /^[a-zA-Z0-9]{12,255}$/;
+const TOKEN_REFRESH_BUFFER_MS = 60_000;
+
 const ordersByTxRef = new Map<string, OrderRecord>();
 const txRefByFlwId = new Map<string, string>();
 const processedWebhookKeys = new Set<string>();
@@ -134,12 +158,65 @@ interface TokenCache {
 }
 
 let cachedToken: TokenCache | null = null;
+let inFlightTokenRequest: Promise<string> | null = null;
 
 function isAllowedFlutterwaveHost(hostname: string): boolean {
   const lower = hostname.toLowerCase();
   if (ALLOWED_FLW_HOSTS.includes(lower)) return true;
   if (lower.endsWith('.flutterwave.com') || lower.endsWith('.flutterwave.io')) return true;
   return false;
+}
+
+/**
+ * Logs structured, strictly non-secret Flutterwave diagnostic metadata.
+ * Never logs access tokens, client secrets, encryption keys, webhook hashes, or raw card data.
+ */
+function logFlwDiagnostic(
+  level: 'warn' | 'error',
+  event: string,
+  details: Record<string, unknown>
+) {
+  const safePayload = {
+    source: 'flutterwave-v4',
+    event,
+    timestamp: new Date().toISOString(),
+    ...details,
+  };
+  if (level === 'error') {
+    console.error(JSON.stringify(safePayload));
+  } else {
+    console.warn(JSON.stringify(safePayload));
+  }
+}
+
+/**
+ * Normalizes a payment amount cleanly by currency.
+ * Whole-unit currencies such as NGN round cleanly to integers (e.g. 154922.50 -> 154923).
+ */
+export function normalizeChargeAmount(amount: number, currency: string): number {
+  const upper = currency.trim().toUpperCase();
+  if (!Number.isFinite(amount)) return 0;
+  if (WHOLE_UNIT_CURRENCIES.has(upper)) {
+    return Math.round(amount);
+  }
+  return Math.round((amount + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Compares reported gateway payment amount against server-expected order amount.
+ * Allows +/- 1 unit rounding tolerance on whole-unit currencies (e.g. NGN 154922.50 vs 154923)
+ * and 0.01 tolerance on decimal currencies.
+ */
+export function amountsMatchForCurrency(
+  paidAmount: number,
+  expectedAmount: number,
+  currency: string
+): boolean {
+  const upper = currency.trim().toUpperCase();
+  const normalizedPaid = normalizeChargeAmount(paidAmount, upper);
+  const normalizedExpected = normalizeChargeAmount(expectedAmount, upper);
+  const tolerance = WHOLE_UNIT_CURRENCIES.has(upper) ? 1 : 0.01;
+  return normalizedPaid + tolerance >= normalizedExpected;
 }
 
 export function getFlutterwaveEnvConfig() {
@@ -180,6 +257,7 @@ export function getFlutterwaveEnvConfig() {
     publicKey,
     env,
     baseUrl,
+    webhookUrl: DEFAULT_PRODUCTION_WEBHOOK_URL,
     configured: Boolean(clientId && clientSecret),
     encryptionConfigured: Boolean(encryptionKey),
     webhookConfigured: Boolean(webhookSecretHash),
@@ -192,6 +270,10 @@ export function getPublicReadinessStatus() {
   const cfg = getFlutterwaveEnvConfig();
   return {
     configured: cfg.configured,
+    authMode: 'v4-oauth2' as const,
+    webhookSignatureMode: 'v4-hmac' as const,
+    webhookUrl: cfg.webhookUrl,
+    apiBaseUrl: cfg.baseUrl,
     env: cfg.env,
     encryptionConfigured: cfg.encryptionConfigured,
     webhookConfigured: cfg.webhookConfigured,
@@ -204,80 +286,111 @@ export function getPublicReadinessStatus() {
 }
 
 /**
- * Obtains and caches an OAuth 2.0 Bearer access token from Flutterwave IDP.
- * Tokens are kept exclusively in server memory and never returned to clients.
+ * Obtains and caches a Flutterwave v4 OAuth 2.0 Bearer access token via client_credentials.
+ * - Tokens last ~10 minutes; cached in memory and refreshed at least 60 seconds before expiry.
+ * - Concurrent callers share a single in-flight token request.
+ * - Tokens are kept exclusively in server memory and never logged or returned to clients.
  */
 export async function getAccessToken(forceRefresh = false): Promise<string> {
   const cfg = getFlutterwaveEnvConfig();
   if (!cfg.configured) {
     throw new FlutterwaveConfigError(
-      `Flutterwave credentials are not configured on the server. Missing: ${cfg.missingKeys.join(', ')}.`
+      `Flutterwave v4 OAuth credentials are not configured on the server. Missing: ${cfg.missingKeys.join(', ')}.`
     );
   }
 
   const now = Date.now();
-  if (!forceRefresh && cachedToken && now < cachedToken.expiresAtMs - 60_000) {
+  if (!forceRefresh && cachedToken && now < cachedToken.expiresAtMs - TOKEN_REFRESH_BUFFER_MS) {
     return cachedToken.accessToken;
   }
 
-  const body = new URLSearchParams({
-    client_id: cfg.clientId,
-    client_secret: cfg.clientSecret,
-    grant_type: 'client_credentials',
-  });
+  if (inFlightTokenRequest && !forceRefresh) {
+    return inFlightTokenRequest;
+  }
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15_000);
-
-  try {
-    const res = await fetch(TOKEN_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: body.toString(),
-      signal: controller.signal,
+  const exchangePromise = (async () => {
+    const body = new URLSearchParams({
+      client_id: cfg.clientId,
+      client_secret: cfg.clientSecret,
+      grant_type: 'client_credentials',
     });
 
-    const data = (await res.json().catch(() => ({}))) as {
-      access_token?: string;
-      expires_in?: number;
-      error?: string;
-      error_description?: string;
-    };
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15_000);
 
-    if (!res.ok || !data.access_token) {
-      cachedToken = null;
+    try {
+      const res = await fetch(TOKEN_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: body.toString(),
+        signal: controller.signal,
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        access_token?: string;
+        expires_in?: number;
+        error?: string;
+        error_description?: string;
+      };
+
+      if (!res.ok || !data.access_token) {
+        cachedToken = null;
+        logFlwDiagnostic('error', 'oauth_token_exchange_failed', {
+          env: cfg.env,
+          httpStatus: res.status,
+          error: typeof data.error === 'string' ? data.error.slice(0, 120) : 'token_error',
+          errorDescription:
+            typeof data.error_description === 'string'
+              ? data.error_description.slice(0, 240)
+              : undefined,
+        });
+        throw new FlutterwaveUpstreamError(
+          res.status === 401 || res.status === 400
+            ? 'Flutterwave v4 OAuth authentication failed. Verify FLW_CLIENT_ID and FLW_CLIENT_SECRET match FLW_ENV.'
+            : `Flutterwave token service returned HTTP ${res.status}.`,
+          res.status >= 400 && res.status < 500 ? 502 : 503
+        );
+      }
+
+      const rawExpiresIn =
+        typeof data.expires_in === 'number' && Number.isFinite(data.expires_in)
+          ? data.expires_in
+          : 600;
+      const safeExpiresInSec = Math.max(65, rawExpiresIn);
+
+      cachedToken = {
+        accessToken: data.access_token,
+        expiresAtMs: Date.now() + safeExpiresInSec * 1000,
+      };
+
+      return data.access_token;
+    } catch (err) {
+      if (err instanceof FlutterwaveConfigError || err instanceof FlutterwaveUpstreamError) {
+        throw err;
+      }
+      logFlwDiagnostic('error', 'oauth_token_network_error', {
+        env: cfg.env,
+        reason: err instanceof Error ? err.name : 'unknown',
+      });
       throw new FlutterwaveUpstreamError(
-        res.status === 401 || res.status === 400
-          ? 'Flutterwave authentication failed. Verify FLW_CLIENT_ID and FLW_CLIENT_SECRET in server secrets.'
-          : `Flutterwave token service returned HTTP ${res.status}.`,
-        res.status >= 400 && res.status < 500 ? 502 : 503
+        'Unable to reach Flutterwave authentication service. Please try again.',
+        502
       );
+    } finally {
+      clearTimeout(timeout);
     }
+  })();
 
-    const expiresInSeconds =
-      typeof data.expires_in === 'number' && Number.isFinite(data.expires_in)
-        ? Math.max(120, data.expires_in)
-        : 600;
-
-    cachedToken = {
-      accessToken: data.access_token,
-      expiresAtMs: now + expiresInSeconds * 1000,
-    };
-
-    return data.access_token;
-  } catch (err) {
-    if (err instanceof FlutterwaveConfigError || err instanceof FlutterwaveUpstreamError) {
-      throw err;
-    }
-    throw new FlutterwaveUpstreamError(
-      'Unable to reach Flutterwave authentication service. Please try again.',
-      502
-    );
+  inFlightTokenRequest = exchangePromise;
+  try {
+    return await exchangePromise;
   } finally {
-    clearTimeout(timeout);
+    if (inFlightTokenRequest === exchangePromise) {
+      inFlightTokenRequest = null;
+    }
   }
 }
 
@@ -363,15 +476,34 @@ export function buildSafeReturnUrl(
 }
 
 export function generateTxRef(): string {
-  return `AT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const candidate = `AT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+    if (!ordersByTxRef.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `AT-${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
 }
 
-function generateIdempotencyKey(txRef: string): string {
-  return `idemp_${txRef}_${crypto.randomBytes(6).toString('hex')}`;
+/**
+ * Generates a strictly alphanumeric key (12-255 chars) for Flutterwave v4 headers
+ * (`X-Idempotency-Key` and `X-Trace-Id`).
+ */
+export function generateAlphanumericHeaderKey(seed?: string): string {
+  const cleanSeed = (seed || '').replace(/[^a-zA-Z0-9]/g, '');
+  const entropy = crypto.randomBytes(10).toString('hex');
+  const combined = `${cleanSeed}${entropy}`.slice(0, 64);
+  if (ALPHANUMERIC_KEY_RE.test(combined)) {
+    return combined;
+  }
+  return crypto.randomBytes(16).toString('hex');
 }
 
-function generateTraceId(): string {
-  return crypto.randomUUID();
+function normalizeAlphanumericKey(raw?: string): string {
+  if (raw && ALPHANUMERIC_KEY_RE.test(raw)) {
+    return raw;
+  }
+  return generateAlphanumericHeaderKey(raw);
 }
 
 export function createPendingOrder(params: {
@@ -385,10 +517,13 @@ export function createPendingOrder(params: {
   cardDetails?: CardDetailsRecord;
 }): OrderRecord {
   const now = new Date().toISOString();
+  const normalizedCurrency = params.currency.trim().toUpperCase();
+  const normalizedAmount = normalizeChargeAmount(params.amount, normalizedCurrency);
+
   const order: OrderRecord = {
     txRef: params.txRef,
-    amount: Math.round(params.amount * 100) / 100,
-    currency: params.currency,
+    amount: normalizedAmount,
+    currency: normalizedCurrency,
     customer: params.customer,
     items: params.items,
     shippingProtection: params.shippingProtection,
@@ -398,9 +533,21 @@ export function createPendingOrder(params: {
     createdAt: now,
     updatedAt: now,
     webhookEvents: [],
+    sentNotifications: [],
   };
   ordersByTxRef.set(order.txRef, order);
   return order;
+}
+
+export function shouldSendOrderNotification(order: OrderRecord, eventLabel: string): boolean {
+  if (!order.sentNotifications) {
+    order.sentNotifications = [];
+  }
+  if (order.sentNotifications.includes(eventLabel)) {
+    return false;
+  }
+  order.sentNotifications.push(eventLabel);
+  return true;
 }
 
 export function getOrderByTxRef(txRef: string): OrderRecord | undefined {
@@ -482,7 +629,7 @@ export function normalizePaymentStatus(rawStatus: unknown): OrderPaymentStatus {
   if (s === 'successful' || s === 'succeeded' || s === 'success' || s === 'completed' || s === 'paid') {
     return 'successful';
   }
-  if (s === 'cancelled' || s === 'canceled' || s === 'abandoned') {
+  if (s === 'cancelled' || s === 'canceled' || s === 'abandoned' || s === 'voided') {
     return 'cancelled';
   }
   if (s === 'failed' || s === 'declined' || s === 'error') {
@@ -491,23 +638,58 @@ export function normalizePaymentStatus(rawStatus: unknown): OrderPaymentStatus {
   return 'pending';
 }
 
+function summarizeUpstreamError(data: Record<string, unknown>) {
+  const errorObj =
+    data.error && typeof data.error === 'object'
+      ? (data.error as Record<string, unknown>)
+      : null;
+
+  const code =
+    typeof errorObj?.code === 'string'
+      ? errorObj.code.slice(0, 80)
+      : typeof data.code === 'string'
+      ? data.code.slice(0, 80)
+      : undefined;
+
+  const message =
+    typeof errorObj?.message === 'string'
+      ? errorObj.message.slice(0, 260)
+      : typeof data.message === 'string'
+      ? data.message.slice(0, 260)
+      : undefined;
+
+  const validationErrors = Array.isArray(errorObj?.validation_errors)
+    ? errorObj.validation_errors.slice(0, 5).map((item) => {
+        if (!item || typeof item !== 'object') return String(item).slice(0, 120);
+        const row = item as Record<string, unknown>;
+        return {
+          field: typeof row.field === 'string' ? row.field.slice(0, 80) : undefined,
+          message: typeof row.message === 'string' ? row.message.slice(0, 160) : undefined,
+        };
+      })
+    : undefined;
+
+  return { code, message, validationErrors };
+}
+
 async function flwAuthenticatedFetch(
   path: string,
-  options: { method: 'GET' | 'POST'; body?: unknown; idempotencyKey?: string },
+  options: { method: 'GET' | 'POST'; body?: unknown; idempotencyKey?: string; traceId?: string },
   retried = false
-): Promise<{ status: number; data: Record<string, unknown> }> {
+): Promise<{ status: number; traceId: string; data: Record<string, unknown> }> {
   const cfg = getFlutterwaveEnvConfig();
   const token = await getAccessToken(retried);
+  const traceId = normalizeAlphanumericKey(options.traceId);
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     Accept: 'application/json',
-    'X-Trace-Id': generateTraceId(),
+    'X-Trace-Id': traceId,
   };
 
   if (options.method === 'POST') {
     headers['Content-Type'] = 'application/json';
-    headers['X-Idempotency-Key'] = options.idempotencyKey || crypto.randomUUID();
+    headers['X-Idempotency-Key'] = normalizeAlphanumericKey(options.idempotencyKey);
   }
 
   const controller = new AbortController();
@@ -522,15 +704,22 @@ async function flwAuthenticatedFetch(
     });
 
     if (res.status === 401 && !retried) {
-      return flwAuthenticatedFetch(path, options, true);
+      return flwAuthenticatedFetch(path, { ...options, traceId }, true);
     }
 
     const parsed = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-    return { status: res.status, data: parsed };
+    return { status: res.status, traceId, data: parsed };
   } catch (err) {
     if (err instanceof FlutterwaveConfigError || err instanceof FlutterwaveUpstreamError) {
       throw err;
     }
+    logFlwDiagnostic('error', 'api_request_network_error', {
+      env: cfg.env,
+      path,
+      method: options.method,
+      traceId,
+      reason: err instanceof Error ? err.name : 'unknown',
+    });
     throw new FlutterwaveUpstreamError(
       'Unable to communicate with Flutterwave payment service. Please try again.',
       502
@@ -580,7 +769,7 @@ function extractRedirectUrl(payload: Record<string, unknown>): string | null {
   return null;
 }
 
-function extractTransactionDetails(payload: Record<string, unknown>) {
+export function extractTransactionDetails(payload: Record<string, unknown>) {
   const rawData = payload.data;
   const record = (
     Array.isArray(rawData)
@@ -597,10 +786,10 @@ function extractTransactionDetails(payload: Record<string, unknown>) {
   const id =
     record.id !== undefined && record.id !== null ? String(record.id) : undefined;
   const txRef =
-    typeof record.tx_ref === 'string'
-      ? record.tx_ref
-      : typeof record.reference === 'string'
+    typeof record.reference === 'string'
       ? record.reference
+      : typeof record.tx_ref === 'string'
+      ? record.tx_ref
       : undefined;
   const currency =
     typeof record.currency === 'string' ? record.currency.trim().toUpperCase() : undefined;
@@ -627,6 +816,39 @@ function extractTransactionDetails(payload: Record<string, unknown>) {
     status,
     paymentType,
   };
+}
+
+export function extractWebhookEventInfo(payload: Record<string, unknown>) {
+  const eventType =
+    typeof payload.type === 'string'
+      ? payload.type
+      : typeof payload.event === 'string'
+      ? payload.event
+      : 'unknown';
+
+  const details = extractTransactionDetails(payload);
+  const eventId =
+    payload.id !== undefined && payload.id !== null
+      ? `evt_${String(payload.id).trim()}`
+      : `${eventType}:${details?.id || details?.txRef || 'none'}:${details?.status || 'none'}`;
+
+  return {
+    eventId,
+    eventType,
+    details,
+  };
+}
+
+export function hasProcessedWebhookKey(eventId: string): boolean {
+  return processedWebhookKeys.has(eventId);
+}
+
+export function markWebhookKeyProcessed(eventId: string): void {
+  processedWebhookKeys.add(eventId);
+  if (processedWebhookKeys.size > 10_000) {
+    const oldest = processedWebhookKeys.values().next().value;
+    if (oldest) processedWebhookKeys.delete(oldest);
+  }
 }
 
 function extractTransferDetails(
@@ -700,12 +922,17 @@ export async function initializeFlutterwaveCheckout(params: {
   transferDetails: ReturnType<typeof extractTransferDetails>;
 }> {
   const { order, returnUrl } = params;
-  const idempotencyKey = generateIdempotencyKey(order.txRef);
+  const cfg = getFlutterwaveEnvConfig();
+  const normalizedAmount = normalizeChargeAmount(order.amount, order.currency);
+  order.amount = normalizedAmount;
+
+  const idempotencyKey = generateAlphanumericHeaderKey(order.txRef);
+  const traceId = generateAlphanumericHeaderKey();
 
   const payload = {
-    tx_ref: order.txRef,
     reference: order.txRef,
-    amount: order.amount,
+    tx_ref: order.txRef,
+    amount: normalizedAmount,
     currency: order.currency,
     redirect_url: returnUrl,
     customer: {
@@ -726,11 +953,12 @@ export async function initializeFlutterwaveCheckout(params: {
     },
   };
 
-  // Call Flutterwave v4 hosted payment creation endpoint
+  // Call Flutterwave v4 OAuth-authenticated payment creation endpoint with alphanumeric X-Idempotency-Key
   const response = await flwAuthenticatedFetch('/payments', {
     method: 'POST',
     body: payload,
     idempotencyKey,
+    traceId,
   });
 
   if (response.status >= 200 && response.status < 300) {
@@ -753,11 +981,25 @@ export async function initializeFlutterwaveCheckout(params: {
     };
   }
 
+  const errInfo = summarizeUpstreamError(response.data);
+  logFlwDiagnostic('error', 'payment_reference_creation_failed', {
+    env: cfg.env,
+    endpoint: '/payments',
+    httpStatus: response.status,
+    txRef: order.txRef,
+    traceId: response.traceId,
+    idempotencyKeyLength: idempotencyKey.length,
+    currency: order.currency,
+    amount: normalizedAmount,
+    errorCode: errInfo.code,
+    errorMessage: errInfo.message,
+    validationErrors: errInfo.validationErrors,
+  });
+
   const message =
-    typeof response.data.message === 'string'
-      ? response.data.message
-      : `Flutterwave checkout initialization returned HTTP ${response.status}.`;
-  throw new FlutterwaveUpstreamError(message, response.status === 401 ? 502 : 502);
+    errInfo.message ||
+    `Flutterwave v4 checkout initialization returned HTTP ${response.status}.`;
+  throw new FlutterwaveUpstreamError(message, 502);
 }
 
 export async function verifyFlutterwaveTransaction(params: {
@@ -783,47 +1025,45 @@ export async function verifyFlutterwaveTransaction(params: {
   const cfg = getFlutterwaveEnvConfig();
   if (!cfg.configured) {
     throw new FlutterwaveConfigError(
-      `Flutterwave credentials are not configured on the server. Missing: ${cfg.missingKeys.join(', ')}.`
+      `Flutterwave v4 OAuth credentials are not configured on the server. Missing: ${cfg.missingKeys.join(', ')}.`
     );
   }
 
-  let response: { status: number; data: Record<string, unknown> } | null = null;
+  let response: { status: number; traceId: string; data: Record<string, unknown> } | null = null;
+  let usedEndpoint = '';
 
+  // Query Flutterwave v4 /charges endpoints exclusively with OAuth 2.0 Bearer auth
   if (transactionId) {
-    response = await flwAuthenticatedFetch(
-      `/transactions/${encodeURIComponent(transactionId)}/verify`,
-      { method: 'GET' }
-    );
-    if (response.status === 404) {
-      response = await flwAuthenticatedFetch(
-        `/charges/${encodeURIComponent(transactionId)}`,
-        { method: 'GET' }
-      );
-    }
+    usedEndpoint = `/charges/${encodeURIComponent(transactionId)}`;
+    response = await flwAuthenticatedFetch(usedEndpoint, { method: 'GET' });
   } else if (txRef) {
-    response = await flwAuthenticatedFetch(
-      `/transactions/verify_by_reference?tx_ref=${encodeURIComponent(txRef)}`,
-      { method: 'GET' }
-    );
-    if (response.status === 404) {
-      response = await flwAuthenticatedFetch(
-        `/charges?reference=${encodeURIComponent(txRef)}`,
-        { method: 'GET' }
-      );
-    }
+    usedEndpoint = `/charges?reference=${encodeURIComponent(txRef)}`;
+    response = await flwAuthenticatedFetch(usedEndpoint, { method: 'GET' });
   }
 
   if (!response || response.status >= 400) {
+    const errInfo = response
+      ? summarizeUpstreamError(response.data)
+      : { code: undefined, message: undefined, validationErrors: undefined };
+    logFlwDiagnostic('warn', 'transaction_verification_failed', {
+      env: cfg.env,
+      endpoint: usedEndpoint,
+      httpStatus: response?.status ?? 502,
+      txRef,
+      transactionId,
+      traceId: response?.traceId,
+      errorCode: errInfo.code,
+      errorMessage: errInfo.message,
+    });
     const errMsg =
-      response && typeof response.data.message === 'string'
-        ? response.data.message
-        : `Unable to verify transaction with Flutterwave (HTTP ${response?.status ?? 502}).`;
+      errInfo.message ||
+      `Unable to verify transaction with Flutterwave v4 (HTTP ${response?.status ?? 502}).`;
     throw new FlutterwaveUpstreamError(errMsg, response?.status === 404 ? 404 : 502);
   }
 
   const details = extractTransactionDetails(response.data);
   if (!details) {
-    throw new FlutterwaveUpstreamError('Flutterwave returned an empty verification payload.', 502);
+    throw new FlutterwaveUpstreamError('Flutterwave v4 returned an empty verification payload.', 502);
   }
 
   const resolvedOrder =
@@ -844,17 +1084,28 @@ export async function verifyFlutterwaveTransaction(params: {
       const currencyMatches =
         !details.currency || details.currency === resolvedOrder.currency;
       const amountMatches =
-        details.amount === undefined || details.amount + 0.01 >= resolvedOrder.amount;
+        details.amount === undefined ||
+        amountsMatchForCurrency(details.amount, resolvedOrder.amount, resolvedOrder.currency);
 
       if (!currencyMatches || !amountMatches) {
         finalStatus = 'pending';
         mismatchWarning =
           'Payment amount or currency did not match the expected order total. Flagged for manual review.';
         resolvedOrder.mismatchWarning = mismatchWarning;
+        logFlwDiagnostic('warn', 'payment_amount_or_currency_mismatch', {
+          env: cfg.env,
+          txRef: resolvedOrder.txRef,
+          expectedCurrency: resolvedOrder.currency,
+          reportedCurrency: details.currency,
+          expectedAmount: resolvedOrder.amount,
+          reportedAmount: details.amount,
+        });
       }
     }
 
-    resolvedOrder.status = finalStatus;
+    if (resolvedOrder.status !== 'successful' || finalStatus === 'successful') {
+      resolvedOrder.status = finalStatus;
+    }
     resolvedOrder.verifiedAt = new Date().toISOString();
     resolvedOrder.updatedAt = resolvedOrder.verifiedAt;
   }
@@ -871,103 +1122,67 @@ export async function verifyFlutterwaveTransaction(params: {
   };
 }
 
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
-  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
 /**
- * Verifies Flutterwave webhook authenticity using constant-time comparison.
- * - Prefers v4 `flutterwave-signature` (base64 HMAC-SHA256 of the raw request body).
- * - Supports legacy v3 `verif-hash` constant-time equality as fallback.
+ * Verifies Flutterwave v4 `flutterwave-signature` strictly using base64 HMAC-SHA256
+ * of the raw unparsed request body keyed with FLW_WEBHOOK_SECRET_HASH and
+ * constant-time comparison. Never accepts legacy v3 static verif-hash headers.
  */
 export function verifyWebhookRequest(
   rawBody: Buffer,
-  headers: {
-    flutterwaveSignature?: string;
-    verifHash?: string;
-  }
-): { valid: boolean; configured: boolean; signatureType?: 'v4-hmac' | 'v3-verif-hash' } {
+  flutterwaveSignature?: string
+): { valid: boolean; configured: boolean; signatureType?: 'v4-hmac' } {
   const cfg = getFlutterwaveEnvConfig();
   if (!cfg.webhookSecretHash) {
     return { valid: false, configured: false };
   }
 
-  const v4Sig = headers.flutterwaveSignature?.trim();
-  if (v4Sig) {
-    const computed = crypto
-      .createHmac('sha256', cfg.webhookSecretHash)
-      .update(rawBody)
-      .digest('base64');
-    const valid = timingSafeStringEqual(computed, v4Sig);
-    return { valid, configured: true, signatureType: 'v4-hmac' };
+  const v4Sig = flutterwaveSignature?.trim();
+  if (!v4Sig || rawBody.length === 0) {
+    return { valid: false, configured: true };
   }
 
-  const v3Hash = headers.verifHash?.trim();
-  if (v3Hash) {
-    const valid = timingSafeStringEqual(cfg.webhookSecretHash, v3Hash);
-    return { valid, configured: true, signatureType: 'v3-verif-hash' };
-  }
+  const computedBase64 = crypto
+    .createHmac('sha256', cfg.webhookSecretHash)
+    .update(rawBody)
+    .digest('base64');
 
-  return { valid: false, configured: true };
+  const expectedBuf = Buffer.from(computedBase64, 'utf8');
+  const receivedBuf = Buffer.from(v4Sig, 'utf8');
+  const valid =
+    expectedBuf.length === receivedBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, receivedBuf);
+
+  return { valid, configured: true, signatureType: 'v4-hmac' };
 }
 
-export function reconcileWebhookEvent(
-  payload: Record<string, unknown>,
-  signatureType: 'v4-hmac' | 'v3-verif-hash'
-): { reconciled: boolean; duplicate: boolean; txRef?: string; status?: string } {
-  const eventType =
-    typeof payload.event === 'string'
-      ? payload.event
-      : typeof payload.type === 'string'
-      ? payload.type
-      : 'unknown';
-
-  const details = extractTransactionDetails(payload);
-  const eventId =
-    payload.id !== undefined
-      ? String(payload.id)
-      : `${eventType}:${details?.id || details?.txRef || 'none'}:${details?.status || 'none'}`;
-
-  if (processedWebhookKeys.has(eventId)) {
-    return {
-      reconciled: false,
-      duplicate: true,
-      txRef: details?.txRef,
-      status: details?.status,
-    };
-  }
-  processedWebhookKeys.add(eventId);
-
-  if (!details) {
-    return { reconciled: false, duplicate: false };
-  }
-
-  const order =
-    (details.txRef ? getOrderByTxRef(details.txRef) : undefined) ||
-    (details.id ? getOrderByFlwId(details.id) : undefined);
-
-  if (!order) {
-    return {
-      reconciled: false,
-      duplicate: false,
-      txRef: details.txRef,
-      status: details.status,
-    };
-  }
-
+export function recordWebhookEventOnOrder(params: {
+  order: OrderRecord;
+  eventId: string;
+  eventType: string;
+  status: OrderPaymentStatus;
+  verifiedViaApi: boolean;
+  reportedId?: string;
+  reportedCurrency?: string;
+  reportedAmount?: number;
+}) {
+  const { order, eventId, eventType, status, verifiedViaApi, reportedId, reportedCurrency, reportedAmount } = params;
   const now = new Date().toISOString();
-  if (details.id) {
-    order.flwTransactionId = details.id;
-    txRefByFlwId.set(details.id, order.txRef);
+
+  if (reportedId) {
+    order.flwTransactionId = reportedId;
+    txRefByFlwId.set(reportedId, order.txRef);
   }
 
-  // Only transition to successful if amount and currency match server-recorded order
-  let nextStatus = details.status;
+  // Only transition to successful when verified via Flutterwave v4 API and amount/currency match
+  let nextStatus: OrderPaymentStatus = status;
+  if (nextStatus === 'successful' && !verifiedViaApi) {
+    nextStatus = 'pending';
+  }
   if (nextStatus === 'successful') {
-    const currencyMatches = !details.currency || details.currency === order.currency;
-    const amountMatches = details.amount === undefined || details.amount + 0.01 >= order.amount;
+    const currencyMatches = !reportedCurrency || reportedCurrency === order.currency;
+    const amountMatches =
+      reportedAmount === undefined ||
+      amountsMatchForCurrency(reportedAmount, order.amount, order.currency);
     if (!currencyMatches || !amountMatches) {
       nextStatus = 'pending';
       order.mismatchWarning =
@@ -975,25 +1190,20 @@ export function reconcileWebhookEvent(
     }
   }
 
-  // Avoid downgrading an already-verified successful order on late pending events
+  // Avoid downgrading an already-verified successful order on late non-final events
   if (order.status !== 'successful' || nextStatus === 'successful') {
     order.status = nextStatus;
   }
 
   order.updatedAt = now;
   order.webhookEvents.push({
+    eventId,
     eventType,
     receivedAt: now,
-    status: details.status,
-    signatureType,
+    status: nextStatus,
+    signatureType: 'v4-hmac',
+    verifiedViaApi,
   });
-
-  return {
-    reconciled: true,
-    duplicate: false,
-    txRef: order.txRef,
-    status: order.status,
-  };
 }
 
 export class FlutterwaveConfigError extends Error {

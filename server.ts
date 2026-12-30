@@ -10,12 +10,18 @@ import {
   buildSafeReturnUrl,
   cancelPendingOrder,
   createPendingOrder,
+  extractWebhookEventInfo,
   generateTxRef,
+  getOrderByFlwId,
   getOrderByTxRef,
   getPublicReadinessStatus,
+  hasProcessedWebhookKey,
   initializeFlutterwaveCheckout,
   listAllOrders,
-  reconcileWebhookEvent,
+  markWebhookKeyProcessed,
+  normalizeChargeAmount,
+  recordWebhookEventOnOrder,
+  shouldSendOrderNotification,
   toPublicOrderSummary,
   verifyFlutterwaveTransaction,
   verifyWebhookRequest,
@@ -88,7 +94,137 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Capture raw request body for cryptographic webhook signature verification
+  // Flutterwave v4 webhook receiver MUST be mounted BEFORE express.json() so the
+  // exact unparsed raw request bytes are used for base64 HMAC-SHA256 verification.
+  app.post(
+    '/api/webhooks/flutterwave',
+    express.raw({ type: '*/*', limit: '1mb' }),
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const flutterwaveSignature = sanitizeText(req.headers['flutterwave-signature'], 512);
+
+      const verification = verifyWebhookRequest(rawBody, flutterwaveSignature || undefined);
+
+      if (!verification.configured) {
+        return res.status(503).json({
+          error: 'FLW_WEBHOOK_SECRET_HASH is not configured on the server.',
+        });
+      }
+
+      if (!verification.valid) {
+        return res.status(401).json({
+          error: 'Invalid or missing flutterwave-signature header.',
+        });
+      }
+
+      let payload: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(rawBody.toString('utf8'));
+        payload = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+      } catch {
+        return res.status(400).json({ error: 'Invalid JSON webhook payload.' });
+      }
+
+      const { eventId, eventType, details } = extractWebhookEventInfo(payload);
+
+      if (hasProcessedWebhookKey(eventId)) {
+        return res.status(200).json({
+          received: true,
+          reconciled: false,
+          duplicate: true,
+        });
+      }
+      markWebhookKeyProcessed(eventId);
+
+      if (!details) {
+        return res.status(200).json({
+          received: true,
+          reconciled: false,
+          duplicate: false,
+        });
+      }
+
+      const candidateOrder =
+        (details.txRef ? getOrderByTxRef(details.txRef) : undefined) ||
+        (details.id ? getOrderByFlwId(details.id) : undefined);
+
+      let verifiedViaApi = false;
+      let verifiedOrder = candidateOrder;
+      let finalStatus = details.status;
+      let verifiedCurrency = details.currency;
+      let verifiedAmount = details.amount;
+      let verifiedId = details.id;
+
+      // Always re-verify with Flutterwave v4 OAuth API before marking an order paid or sending notifications.
+      if (details.id || details.txRef) {
+        try {
+          const check = await verifyFlutterwaveTransaction({
+            txRef: details.txRef,
+            transactionId: details.id,
+          });
+          verifiedViaApi = true;
+          verifiedOrder = check.order || verifiedOrder;
+          finalStatus = check.status;
+          verifiedCurrency = check.currency ?? verifiedCurrency;
+          verifiedAmount = check.amount ?? verifiedAmount;
+          verifiedId = check.transactionId ?? verifiedId;
+        } catch (err) {
+          console.warn(
+            JSON.stringify({
+              source: 'flutterwave-v4',
+              event: 'webhook_reverify_deferred',
+              eventId,
+              eventType,
+              txRef: details.txRef,
+              transactionId: details.id,
+              reason: err instanceof Error ? err.message.slice(0, 180) : 'upstream_error',
+              timestamp: new Date().toISOString(),
+            })
+          );
+        }
+      }
+
+      let reconciled = false;
+      if (verifiedOrder) {
+        recordWebhookEventOnOrder({
+          order: verifiedOrder,
+          eventId,
+          eventType,
+          status: finalStatus,
+          verifiedViaApi,
+          reportedId: verifiedId,
+          reportedCurrency: verifiedCurrency,
+          reportedAmount: verifiedAmount,
+        });
+        reconciled = true;
+
+        const notifyLabel =
+          verifiedOrder.status === 'successful' && verifiedViaApi
+            ? 'Payment Verified'
+            : verifiedOrder.status === 'cancelled'
+            ? 'Payment Cancelled'
+            : verifiedOrder.status === 'failed'
+            ? 'Payment Failed'
+            : null;
+
+        if (notifyLabel && shouldSendOrderNotification(verifiedOrder, notifyLabel)) {
+          void notifyCheckoutEmail(verifiedOrder, notifyLabel);
+        }
+      }
+
+      return res.status(200).json({
+        received: true,
+        verified: verifiedViaApi,
+        reconciled,
+        duplicate: false,
+      });
+    }
+  );
+
+  // Parse JSON payloads for all remaining API routes
   app.use(
     express.json({
       limit: '1mb',
@@ -249,11 +385,18 @@ async function startServer() {
       const items = validateItems(body.items);
       const shippingProtection = Boolean(body.shippingProtection);
       const promoCode = sanitizeText(body.promoCode, 40) || undefined;
+      const normalizedAmount = normalizeChargeAmount(rawAmount, currency);
+
+      if (!Number.isFinite(normalizedAmount) || normalizedAmount <= 0) {
+        return res.status(400).json({
+          error: 'Calculated payment amount is invalid after currency rounding.',
+        });
+      }
 
       const txRef = generateTxRef();
       const order = createPendingOrder({
         txRef,
-        amount: rawAmount,
+        amount: normalizedAmount,
         currency,
         customer: {
           name,
@@ -288,6 +431,21 @@ async function startServer() {
           flwChargeId = session.flwChargeId;
           transferDetails = session.transferDetails;
         } catch (upstreamErr) {
+          console.error(
+            JSON.stringify({
+              source: 'flutterwave-v4',
+              event: 'checkout_initialize_upstream_error',
+              txRef,
+              currency,
+              amount: normalizedAmount,
+              inlineFallback: readiness.inlineConfigured,
+              reason:
+                upstreamErr instanceof Error
+                  ? upstreamErr.message.slice(0, 220)
+                  : 'unknown_error',
+              timestamp: new Date().toISOString(),
+            })
+          );
           // If inline widget is available with FLW_PUBLIC_KEY, keep pending order for inline popup flow
           if (!readiness.inlineConfigured) {
             throw upstreamErr;
@@ -296,7 +454,9 @@ async function startServer() {
       }
 
       // Automatically email checkout client details to auratint.com@gmail.com (never includes card data)
-      void notifyCheckoutEmail(order, 'Order Initiated');
+      if (shouldSendOrderNotification(order, 'Order Initiated')) {
+        void notifyCheckoutEmail(order, 'Order Initiated');
+      }
 
       return res.status(201).json({
         tx_ref: txRef,
@@ -378,14 +538,15 @@ async function startServer() {
       });
 
       if (result.order && (result.status === 'successful' || result.status === 'failed' || result.status === 'cancelled')) {
-        void notifyCheckoutEmail(
-          result.order,
+        const notifyLabel =
           result.status === 'successful'
             ? 'Payment Verified'
             : result.status === 'cancelled'
             ? 'Payment Cancelled'
-            : 'Payment Failed'
-        );
+            : 'Payment Failed';
+        if (shouldSendOrderNotification(result.order, notifyLabel)) {
+          void notifyCheckoutEmail(result.order, notifyLabel);
+        }
       }
 
       return res.json({
@@ -425,7 +586,9 @@ async function startServer() {
     if (!order) {
       return res.status(404).json({ error: 'Order not found.' });
     }
-    void notifyCheckoutEmail(order, 'Payment Cancelled');
+    if (shouldSendOrderNotification(order, 'Payment Cancelled')) {
+      void notifyCheckoutEmail(order, 'Payment Cancelled');
+    }
     return res.json({
       tx_ref: order.txRef,
       status: order.status,
@@ -446,60 +609,7 @@ async function startServer() {
     return res.json({ order: toPublicOrderSummary(order) });
   });
 
-  // Flutterwave webhook receiver (raw-body HMAC-SHA256 / verif-hash verification)
-  app.post('/api/webhooks/flutterwave', (req: RawBodyRequest, res: Response) => {
-    const rawBody = req.rawBody ?? Buffer.from(JSON.stringify(req.body || {}), 'utf8');
-    const flutterwaveSignature = sanitizeText(req.headers['flutterwave-signature'], 512);
-    const verifHash = sanitizeText(req.headers['verif-hash'], 512);
-
-    const verification = verifyWebhookRequest(rawBody, {
-      flutterwaveSignature: flutterwaveSignature || undefined,
-      verifHash: verifHash || undefined,
-    });
-
-    if (!verification.configured) {
-      return res.status(503).json({
-        error: 'FLW_WEBHOOK_SECRET_HASH is not configured on the server.',
-      });
-    }
-
-    if (!verification.valid || !verification.signatureType) {
-      return res.status(401).json({
-        error: 'Invalid or missing webhook signature.',
-      });
-    }
-
-    const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
-      string,
-      unknown
-    >;
-    const outcome = reconcileWebhookEvent(payload, verification.signatureType);
-
-    if (outcome.reconciled && !outcome.duplicate && outcome.txRef) {
-      const reconciledOrder = getOrderByTxRef(outcome.txRef);
-      if (
-        reconciledOrder &&
-        (reconciledOrder.status === 'successful' ||
-          reconciledOrder.status === 'failed' ||
-          reconciledOrder.status === 'cancelled')
-      ) {
-        void notifyCheckoutEmail(
-          reconciledOrder,
-          reconciledOrder.status === 'successful'
-            ? 'Payment Verified'
-            : reconciledOrder.status === 'cancelled'
-            ? 'Payment Cancelled'
-            : 'Payment Failed'
-        );
-      }
-    }
-
-    return res.status(200).json({
-      received: true,
-      reconciled: outcome.reconciled,
-      duplicate: outcome.duplicate,
-    });
-  });
+  // Webhook route is registered before express.json() above for raw-body HMAC-SHA256 verification.
 
   // ===== ADMIN PANEL API (strictly authenticated via server session) =====
   app.get('/api/admin/status', (req: Request, res: Response) => {
@@ -519,8 +629,10 @@ async function startServer() {
     const clientIp = sanitizeText(req.ip || req.socket.remoteAddress || 'unknown', 80);
     const rateCheck = checkLoginRateLimit(clientIp);
     if (!rateCheck.allowed) {
+      const retryAfterSec = rateCheck.retryAfterSec ?? 60;
       return res.status(429).json({
-        error: `Too many attempts. Please wait ${rateCheck.retryAfterSec ?? 60} seconds before trying again.`,
+        error: `Too many attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+        retryAfterSec,
       });
     }
 
@@ -558,8 +670,10 @@ async function startServer() {
     const clientIp = sanitizeText(req.ip || req.socket.remoteAddress || 'unknown', 80);
     const rateCheck = checkLoginRateLimit(clientIp);
     if (!rateCheck.allowed) {
+      const retryAfterSec = rateCheck.retryAfterSec ?? 60;
       return res.status(429).json({
-        error: `Too many failed login attempts. Please wait ${rateCheck.retryAfterSec ?? 60} seconds before trying again.`,
+        error: `Too many failed login attempts. Please wait ${retryAfterSec} seconds before trying again.`,
+        retryAfterSec,
       });
     }
 

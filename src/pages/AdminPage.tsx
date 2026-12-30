@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -134,15 +134,24 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
 
   const [loginUsername, setLoginUsername] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [loginTouched, setLoginTouched] = useState<{ username: boolean; password: boolean }>({
+    username: false,
+    password: false,
+  });
   const [showPassword, setShowPassword] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [retryCountdown, setRetryCountdown] = useState<number>(0);
 
   const [setupUsername, setSetupUsername] = useState('AuraTint');
   const [setupPassword, setSetupPassword] = useState('');
   const [setupConfirmPassword, setSetupConfirmPassword] = useState('');
   const [setupError, setSetupError] = useState<string | null>(null);
   const [isSettingUp, setIsSettingUp] = useState(false);
+
+  const loginUsernameRef = useRef<HTMLInputElement | null>(null);
+  const loginPasswordRef = useRef<HTMLInputElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<'orders' | 'cards' | 'inquiries' | 'system'>('orders');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -177,6 +186,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         saveToken(null);
         setDashboard(null);
         setAdminUsername('');
+        setLoginError('Your session expired. Please sign in again.');
         return;
       }
       const json = await res.json().catch(() => null);
@@ -229,14 +239,74 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     };
   }, []);
 
-  const handleSetup = async (e: React.FormEvent) => {
+  // Real-time countdown when login/setup hits rate limiting.
+  useEffect(() => {
+    if (retryCountdown <= 0) return;
+    const timer = window.setInterval(() => {
+      setRetryCountdown((prev) => {
+        if (prev <= 1) {
+          setLoginError(null);
+          setSetupError(null);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryCountdown]);
+
+  // Autofocus username input once auth state is ready and user is signed out.
+  useEffect(() => {
+    if (authReady && !token && !setupRequired) {
+      loginUsernameRef.current?.focus();
+    }
+  }, [authReady, token, setupRequired]);
+
+  const handleModifierCheck = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (typeof e.getModifierState === 'function') {
+      setCapsLockOn(e.getModifierState('CapsLock'));
+    }
+  };
+
+  const trimmedLoginUsername = loginUsername.trim();
+  const loginUsernameHasOuterSpace =
+    loginUsername.length > 0 && loginUsername !== trimmedLoginUsername;
+  const loginPasswordHasOuterSpace =
+    loginPassword.length > 0 && loginPassword !== loginPassword.trim();
+  const canSubmitLogin =
+    trimmedLoginUsername.length > 0 && loginPassword.length > 0 && !isLoggingIn && retryCountdown <= 0;
+
+  const trimmedSetupUsername = setupUsername.trim();
+  const setupUsernameValid = trimmedSetupUsername.length >= 2 && trimmedSetupUsername.length <= 64;
+  const setupPasswordLongEnough = setupPassword.length >= 8;
+  const setupPasswordsMatch =
+    setupConfirmPassword.length > 0 && setupPassword === setupConfirmPassword;
+  const canSubmitSetup =
+    setupUsernameValid &&
+    setupPasswordLongEnough &&
+    setupPasswordsMatch &&
+    !isSettingUp &&
+    retryCountdown <= 0;
+
+  const handleSetup = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (retryCountdown > 0) return;
     setSetupError(null);
-    if (setupPassword.length < 8) {
+
+    const formData = new FormData(e.currentTarget);
+    const effectiveUsername = (setupUsername || String(formData.get('username') || '')).trim();
+    const effectivePassword = setupPassword || String(formData.get('password') || '');
+    const effectiveConfirm = setupConfirmPassword || String(formData.get('confirmPassword') || '');
+
+    if (effectiveUsername.length < 2 || effectiveUsername.length > 64) {
+      setSetupError('Username must be between 2 and 64 characters.');
+      return;
+    }
+    if (effectivePassword.length < 8) {
       setSetupError('Password must be at least 8 characters long.');
       return;
     }
-    if (setupPassword !== setupConfirmPassword) {
+    if (effectivePassword !== effectiveConfirm) {
       setSetupError('Passwords do not match.');
       return;
     }
@@ -247,23 +317,27 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: setupUsername.trim(),
-          password: setupPassword,
-          confirmPassword: setupConfirmPassword,
+          username: effectiveUsername,
+          password: effectivePassword,
+          confirmPassword: effectiveConfirm,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 429 && typeof data.retryAfterSec === 'number') {
+          setRetryCountdown(Math.max(1, Math.ceil(data.retryAfterSec)));
+        }
         setSetupError(data.error || 'Could not complete admin setup.');
         if (res.status === 409) {
           setSetupRequired(false);
         }
         return;
       }
+      setRetryCountdown(0);
       setSetupPassword('');
       setSetupConfirmPassword('');
       setSetupRequired(false);
-      setAdminUsername(data.username || setupUsername.trim());
+      setAdminUsername(data.username || effectiveUsername);
       saveToken(data.token);
       await fetchDashboard(data.token);
     } catch {
@@ -273,8 +347,27 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     }
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (retryCountdown > 0) return;
+
+    // Fallback to FormData so browser password managers that autofill on submit still work.
+    const formData = new FormData(e.currentTarget);
+    const effectiveUsername = (loginUsername || String(formData.get('username') || '')).trim();
+    const effectivePassword = loginPassword || String(formData.get('password') || '');
+
+    setLoginTouched({ username: true, password: true });
+    if (!effectiveUsername || !effectivePassword) {
+      setLoginError('Enter both your username and password.');
+      if (!effectiveUsername) {
+        loginUsernameRef.current?.focus();
+      } else {
+        loginPasswordRef.current?.focus();
+      }
+      return;
+    }
+
+    setLoginUsername(effectiveUsername);
     setLoginError(null);
     setIsLoggingIn(true);
     try {
@@ -282,8 +375,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: loginUsername.trim(),
-          password: loginPassword,
+          username: effectiveUsername,
+          password: effectivePassword,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -291,11 +384,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         if (res.status === 503) {
           setSetupRequired(true);
         }
+        if (res.status === 429 && typeof data.retryAfterSec === 'number') {
+          setRetryCountdown(Math.max(1, Math.ceil(data.retryAfterSec)));
+        }
         setLoginError(data.error || 'Unable to sign in.');
+        window.requestAnimationFrame(() => {
+          loginPasswordRef.current?.focus();
+          loginPasswordRef.current?.select();
+        });
         return;
       }
+      setRetryCountdown(0);
       setLoginPassword('');
-      setAdminUsername(data.username || loginUsername.trim());
+      setLoginTouched({ username: false, password: false });
+      setAdminUsername(data.username || effectiveUsername);
       saveToken(data.token);
       await fetchDashboard(data.token);
     } catch {
@@ -456,40 +558,82 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
                 </div>
               )}
 
-              <form onSubmit={handleSetup} className="space-y-4">
+              <form onSubmit={handleSetup} noValidate className="space-y-4">
                 <div>
-                  <label htmlFor="admin-setup-username" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
-                    Admin Username
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="admin-setup-username" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Admin Username
+                    </label>
+                    <span
+                      className={`text-[10px] font-medium transition-colors ${
+                        setupUsernameValid ? 'text-emerald-400' : 'text-neutral-500'
+                      }`}
+                    >
+                      {setupUsernameValid ? 'Ready' : `${trimmedSetupUsername.length}/2+ chars`}
+                    </span>
+                  </div>
                   <input
                     id="admin-setup-username"
+                    name="username"
                     type="text"
                     autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required
                     minLength={2}
                     maxLength={64}
                     value={setupUsername}
-                    onChange={(e) => setSetupUsername(e.target.value)}
+                    onChange={(e) => {
+                      setSetupUsername(e.target.value);
+                      if (setupError) setSetupError(null);
+                    }}
                     placeholder="Enter username"
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                    className={`w-full px-3.5 py-2.5 bg-neutral-950 border rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden transition-colors [&:-webkit-autofill]:[-webkit-text-fill-color:#fff] [&:-webkit-autofill]:[box-shadow:0_0_0_1000px_#0a0a0a_inset] ${
+                      setupUsername.length > 0 && !setupUsernameValid
+                        ? 'border-amber-500/80 focus:border-amber-400'
+                        : 'border-neutral-700 focus:border-white'
+                    }`}
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="admin-setup-password" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
-                    Create Password
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="admin-setup-password" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Create Password
+                    </label>
+                    <span
+                      className={`text-[10px] font-medium transition-colors ${
+                        setupPasswordLongEnough ? 'text-emerald-400' : 'text-neutral-500'
+                      }`}
+                    >
+                      {setupPasswordLongEnough ? 'Strong enough' : `${setupPassword.length}/8+ chars`}
+                    </span>
+                  </div>
                   <div className="relative">
                     <input
                       id="admin-setup-password"
+                      name="password"
                       type={showPassword ? 'text' : 'password'}
                       autoComplete="new-password"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       required
                       minLength={8}
                       value={setupPassword}
-                      onChange={(e) => setSetupPassword(e.target.value)}
+                      onChange={(e) => {
+                        setSetupPassword(e.target.value);
+                        if (setupError) setSetupError(null);
+                      }}
+                      onKeyDown={handleModifierCheck}
+                      onKeyUp={handleModifierCheck}
                       placeholder="At least 8 characters"
-                      className="w-full px-3.5 py-2.5 pr-10 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                      className={`w-full px-3.5 py-2.5 pr-10 bg-neutral-950 border rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden transition-colors [&:-webkit-autofill]:[-webkit-text-fill-color:#fff] [&:-webkit-autofill]:[box-shadow:0_0_0_1000px_#0a0a0a_inset] ${
+                        setupPassword.length > 0 && !setupPasswordLongEnough
+                          ? 'border-amber-500/80 focus:border-amber-400'
+                          : 'border-neutral-700 focus:border-white'
+                      }`}
                     />
                     <button
                       type="button"
@@ -500,34 +644,71 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
                       {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
+                  {capsLockOn && (
+                    <p className="mt-1.5 text-[11px] text-amber-400 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Caps Lock is on</span>
+                    </p>
+                  )}
                 </div>
 
                 <div>
-                  <label htmlFor="admin-setup-confirm" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
-                    Confirm Password
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="admin-setup-confirm" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Confirm Password
+                    </label>
+                    {setupConfirmPassword.length > 0 && (
+                      <span
+                        className={`text-[10px] font-medium transition-colors ${
+                          setupPasswordsMatch ? 'text-emerald-400' : 'text-red-400'
+                        }`}
+                      >
+                        {setupPasswordsMatch ? 'Matches' : 'Does not match'}
+                      </span>
+                    )}
+                  </div>
                   <input
                     id="admin-setup-confirm"
+                    name="confirmPassword"
                     type={showPassword ? 'text' : 'password'}
                     autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required
                     minLength={8}
                     value={setupConfirmPassword}
-                    onChange={(e) => setSetupConfirmPassword(e.target.value)}
+                    onChange={(e) => {
+                      setSetupConfirmPassword(e.target.value);
+                      if (setupError) setSetupError(null);
+                    }}
+                    onKeyDown={handleModifierCheck}
+                    onKeyUp={handleModifierCheck}
                     placeholder="Re-enter password"
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                    className={`w-full px-3.5 py-2.5 bg-neutral-950 border rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden transition-colors [&:-webkit-autofill]:[-webkit-text-fill-color:#fff] [&:-webkit-autofill]:[box-shadow:0_0_0_1000px_#0a0a0a_inset] ${
+                      setupConfirmPassword.length > 0 && !setupPasswordsMatch
+                        ? 'border-red-500/80 focus:border-red-400'
+                        : setupPasswordsMatch
+                        ? 'border-emerald-600/80 focus:border-emerald-400'
+                        : 'border-neutral-700 focus:border-white'
+                    }`}
                   />
                 </div>
 
                 <button
                   type="submit"
-                  disabled={isSettingUp}
-                  className="w-full py-3.5 bg-[#055c38] hover:bg-[#044a2d] disabled:bg-neutral-700 text-white font-heading font-bold uppercase tracking-wider text-sm rounded-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  disabled={!canSubmitSetup}
+                  className="w-full py-3.5 bg-[#055c38] hover:bg-[#044a2d] disabled:bg-neutral-700 disabled:text-neutral-400 disabled:cursor-not-allowed text-white font-heading font-bold uppercase tracking-wider text-sm rounded-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {isSettingUp ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
                       <span>Setting Up...</span>
+                    </>
+                  ) : retryCountdown > 0 ? (
+                    <>
+                      <Clock className="w-4 h-4" />
+                      <span>Try again in {retryCountdown}s</span>
                     </>
                   ) : (
                     <>
@@ -541,64 +722,224 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
           ) : (
             <>
               {loginError && (
-                <div className="p-3 rounded-md bg-red-950/70 border border-red-700/60 text-red-200 text-xs flex items-start gap-2">
+                <div
+                  role="alert"
+                  aria-live="polite"
+                  className="p-3 rounded-md bg-red-950/70 border border-red-700/60 text-red-200 text-xs flex items-start gap-2"
+                >
                   <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-                  <span>{loginError}</span>
+                  <span>
+                    {retryCountdown > 0
+                      ? `Too many failed attempts. Please wait ${retryCountdown}s before trying again.`
+                      : loginError}
+                  </span>
                 </div>
               )}
 
-              <form onSubmit={handleLogin} className="space-y-4">
+              <form onSubmit={handleLogin} noValidate className="space-y-4">
                 <div>
-                  <label htmlFor="admin-username" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
-                    Username
-                  </label>
-                  <input
-                    id="admin-username"
-                    type="text"
-                    autoComplete="username"
-                    required
-                    value={loginUsername}
-                    onChange={(e) => setLoginUsername(e.target.value)}
-                    placeholder="Enter username"
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
-                  />
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="admin-username" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Username
+                    </label>
+                    <span
+                      className={`text-[10px] font-medium transition-colors flex items-center gap-1 ${
+                        trimmedLoginUsername.length > 0
+                          ? 'text-emerald-400'
+                          : loginTouched.username
+                          ? 'text-red-400'
+                          : 'text-neutral-500'
+                      }`}
+                    >
+                      {trimmedLoginUsername.length > 0 ? (
+                        <>
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>Ready</span>
+                        </>
+                      ) : loginTouched.username ? (
+                        <span>Required</span>
+                      ) : (
+                        <span>Case-insensitive</span>
+                      )}
+                    </span>
+                  </div>
+                  <div className="relative">
+                    <input
+                      ref={loginUsernameRef}
+                      id="admin-username"
+                      name="username"
+                      type="text"
+                      autoComplete="username"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      required
+                      value={loginUsername}
+                      onChange={(e) => {
+                        setLoginUsername(e.target.value);
+                        if (!loginTouched.username) {
+                          setLoginTouched((prev) => ({ ...prev, username: true }));
+                        }
+                        if (loginError && retryCountdown <= 0) setLoginError(null);
+                      }}
+                      onBlur={() => setLoginTouched((prev) => ({ ...prev, username: true }))}
+                      placeholder="Enter username"
+                      className={`w-full px-3.5 py-2.5 pr-9 bg-neutral-950 border rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden transition-colors [&:-webkit-autofill]:[-webkit-text-fill-color:#fff] [&:-webkit-autofill]:[box-shadow:0_0_0_1000px_#0a0a0a_inset] ${
+                        loginTouched.username && trimmedLoginUsername.length === 0
+                          ? 'border-red-500/80 focus:border-red-400'
+                          : trimmedLoginUsername.length > 0
+                          ? 'border-neutral-600 focus:border-emerald-400'
+                          : 'border-neutral-700 focus:border-white'
+                      }`}
+                    />
+                    {loginUsername.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoginUsername('');
+                          if (loginError && retryCountdown <= 0) setLoginError(null);
+                          loginUsernameRef.current?.focus();
+                        }}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-500 hover:text-white cursor-pointer"
+                        aria-label="Clear username"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  {loginUsernameHasOuterSpace && (
+                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-amber-400">
+                      <span>Extra space at start or end</span>
+                      <button
+                        type="button"
+                        onClick={() => setLoginUsername(trimmedLoginUsername)}
+                        className="underline hover:text-amber-300 cursor-pointer"
+                      >
+                        Trim
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div>
-                  <label htmlFor="admin-password" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400 mb-1.5">
-                    Password
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="admin-password" className="block text-[11px] font-semibold uppercase tracking-wider text-neutral-400">
+                      Password
+                    </label>
+                    <span
+                      className={`text-[10px] font-medium transition-colors flex items-center gap-1 ${
+                        loginPassword.length > 0
+                          ? 'text-emerald-400'
+                          : loginTouched.password
+                          ? 'text-red-400'
+                          : 'text-neutral-500'
+                      }`}
+                    >
+                      {loginPassword.length > 0 ? (
+                        <>
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>{loginPassword.length} chars</span>
+                        </>
+                      ) : loginTouched.password ? (
+                        <span>Required</span>
+                      ) : (
+                        <span>Case-sensitive</span>
+                      )}
+                    </span>
+                  </div>
                   <div className="relative">
                     <input
+                      ref={loginPasswordRef}
                       id="admin-password"
+                      name="password"
                       type={showPassword ? 'text' : 'password'}
                       autoComplete="current-password"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       required
                       value={loginPassword}
-                      onChange={(e) => setLoginPassword(e.target.value)}
+                      onChange={(e) => {
+                        setLoginPassword(e.target.value);
+                        if (!loginTouched.password) {
+                          setLoginTouched((prev) => ({ ...prev, password: true }));
+                        }
+                        if (loginError && retryCountdown <= 0) setLoginError(null);
+                      }}
+                      onKeyDown={handleModifierCheck}
+                      onKeyUp={handleModifierCheck}
+                      onBlur={() => {
+                        setCapsLockOn(false);
+                        setLoginTouched((prev) => ({ ...prev, password: true }));
+                      }}
                       placeholder="Enter password"
-                      className="w-full px-3.5 py-2.5 pr-10 bg-neutral-950 border border-neutral-700 rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden focus:border-white"
+                      className={`w-full px-3.5 py-2.5 pr-16 bg-neutral-950 border rounded-sm text-sm text-white placeholder-neutral-500 focus:outline-hidden transition-colors [&:-webkit-autofill]:[-webkit-text-fill-color:#fff] [&:-webkit-autofill]:[box-shadow:0_0_0_1000px_#0a0a0a_inset] ${
+                        loginTouched.password && loginPassword.length === 0
+                          ? 'border-red-500/80 focus:border-red-400'
+                          : loginPassword.length > 0
+                          ? 'border-neutral-600 focus:border-emerald-400'
+                          : 'border-neutral-700 focus:border-white'
+                      }`}
                     />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white cursor-pointer"
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
+                    <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5">
+                      {loginPassword.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoginPassword('');
+                            if (loginError && retryCountdown <= 0) setLoginError(null);
+                            loginPasswordRef.current?.focus();
+                          }}
+                          className="text-neutral-500 hover:text-white cursor-pointer"
+                          aria-label="Clear password"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="text-neutral-400 hover:text-white cursor-pointer"
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
                   </div>
+                  {capsLockOn && (
+                    <p className="mt-1.5 text-[11px] text-amber-400 flex items-center gap-1">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Caps Lock is on</span>
+                    </p>
+                  )}
+                  {loginPasswordHasOuterSpace && (
+                    <div className="mt-1.5 flex items-center justify-between text-[11px] text-amber-400">
+                      <span>Extra space at start or end</span>
+                      <button
+                        type="button"
+                        onClick={() => setLoginPassword(loginPassword.trim())}
+                        className="underline hover:text-amber-300 cursor-pointer"
+                      >
+                        Trim
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <button
                   type="submit"
-                  disabled={isLoggingIn}
-                  className="w-full py-3.5 bg-[#055c38] hover:bg-[#044a2d] disabled:bg-neutral-700 text-white font-heading font-bold uppercase tracking-wider text-sm rounded-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  disabled={!canSubmitLogin}
+                  className="w-full py-3.5 bg-[#055c38] hover:bg-[#044a2d] disabled:bg-neutral-700 disabled:text-neutral-400 disabled:cursor-not-allowed text-white font-heading font-bold uppercase tracking-wider text-sm rounded-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   {isLoggingIn ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
                       <span>Signing In...</span>
+                    </>
+                  ) : retryCountdown > 0 ? (
+                    <>
+                      <Clock className="w-4 h-4" />
+                      <span>Try again in {retryCountdown}s</span>
                     </>
                   ) : (
                     <>
@@ -1062,69 +1403,140 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
 
         {/* ===== SYSTEM STATUS TAB ===== */}
         {activeTab === 'system' && dashboard && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {[
-              {
-                label: 'Admin Credentials',
-                ok: dashboard.system.adminConfigured,
-                detail:
-                  dashboard.system.adminAuthSource === 'env'
-                    ? 'Configured via server secrets'
-                    : dashboard.system.adminAuthSource === 'claimed'
-                    ? 'Claimed via first-run setup (add ADMIN_PASSWORD in Secrets to persist across restarts)'
-                    : 'Set up on /admin or add ADMIN_PASSWORD in Settings → Secrets',
-              },
-              {
-                label: 'Flutterwave Server API',
-                ok: dashboard.system.flutterwave.configured,
-                detail: dashboard.system.flutterwave.configured
-                  ? `Ready (${dashboard.system.flutterwave.env})`
-                  : `Missing: ${dashboard.system.flutterwave.missingKeys.join(', ')}`,
-              },
-              {
-                label: 'Flutterwave Inline Widget',
-                ok: Boolean(dashboard.system.flutterwave.inlineConfigured),
-                detail: dashboard.system.flutterwave.inlineConfigured
-                  ? 'FLW_PUBLIC_KEY configured'
-                  : 'Optional: add FLW_PUBLIC_KEY for inline card popup',
-              },
-              {
-                label: 'Flutterwave Webhook Secret',
-                ok: dashboard.system.flutterwave.webhookConfigured,
-                detail: dashboard.system.flutterwave.webhookConfigured
-                  ? 'Signature verification active'
-                  : 'Add FLW_WEBHOOK_SECRET_HASH in Settings → Secrets',
-              },
-              {
-                label: `Email Notifications (${dashboard.system.notifications.recipient})`,
-                ok: dashboard.system.notifications.configured,
-                detail: dashboard.system.notifications.configured
-                  ? `Live delivery via ${dashboard.system.notifications.provider.toUpperCase()}`
-                  : 'Add SMTP_USER/SMTP_PASS (Gmail App Password) or RESEND_API_KEY',
-              },
-            ].map((row) => (
-              <div
-                key={row.label}
-                className="bg-white border border-neutral-200 rounded-lg p-5 flex items-start justify-between gap-4"
-              >
-                <div className="space-y-1">
-                  <p className="font-semibold text-sm text-neutral-900 flex items-center gap-2">
-                    <Server className="w-4 h-4 text-neutral-500" />
-                    {row.label}
-                  </p>
-                  <p className="text-xs text-neutral-500">{row.detail}</p>
-                </div>
-                <span
-                  className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-xs shrink-0 ${
-                    row.ok
-                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                      : 'bg-amber-100 text-amber-800 border border-amber-200'
-                  }`}
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {[
+                {
+                  label: 'Admin Credentials',
+                  ok: dashboard.system.adminConfigured,
+                  detail:
+                    dashboard.system.adminAuthSource === 'env'
+                      ? 'Configured via server secrets'
+                      : dashboard.system.adminAuthSource === 'claimed'
+                      ? 'Claimed via first-run setup (add ADMIN_PASSWORD in Secrets to persist across restarts)'
+                      : 'Set up on /admin or add ADMIN_PASSWORD in Settings → Secrets',
+                },
+                {
+                  label: 'Flutterwave v4 OAuth 2.0 API',
+                  ok: dashboard.system.flutterwave.configured,
+                  detail: dashboard.system.flutterwave.configured
+                    ? `Active (${dashboard.system.flutterwave.env}) • client_credentials cached in memory`
+                    : `Missing: ${dashboard.system.flutterwave.missingKeys.join(', ')}`,
+                },
+                {
+                  label: 'Flutterwave Encryption Key',
+                  ok: dashboard.system.flutterwave.encryptionConfigured,
+                  detail: dashboard.system.flutterwave.encryptionConfigured
+                    ? 'FLW_ENCRYPTION_KEY configured (server-only)'
+                    : 'Add FLW_ENCRYPTION_KEY in server secrets',
+                },
+                {
+                  label: 'Flutterwave v4 Webhook HMAC',
+                  ok: dashboard.system.flutterwave.webhookConfigured,
+                  detail: dashboard.system.flutterwave.webhookConfigured
+                    ? 'Raw-body base64 HMAC-SHA256 (flutterwave-signature) active'
+                    : 'Add FLW_WEBHOOK_SECRET_HASH in Settings → Secrets',
+                },
+                {
+                  label: 'Flutterwave Inline Widget',
+                  ok: Boolean(dashboard.system.flutterwave.inlineConfigured),
+                  detail: dashboard.system.flutterwave.inlineConfigured
+                    ? 'FLW_PUBLIC_KEY configured'
+                    : 'Optional: add FLW_PUBLIC_KEY for inline card popup',
+                },
+                {
+                  label: `Email Notifications (${dashboard.system.notifications.recipient})`,
+                  ok: dashboard.system.notifications.configured,
+                  detail: dashboard.system.notifications.configured
+                    ? `Live delivery via ${dashboard.system.notifications.provider.toUpperCase()}`
+                    : 'Add SMTP_USER/SMTP_PASS (Gmail App Password) or RESEND_API_KEY',
+                },
+              ].map((row) => (
+                <div
+                  key={row.label}
+                  className="bg-white border border-neutral-200 rounded-lg p-5 flex items-start justify-between gap-4"
                 >
-                  {row.ok ? 'Active' : 'Setup Needed'}
+                  <div className="space-y-1">
+                    <p className="font-semibold text-sm text-neutral-900 flex items-center gap-2">
+                      <Server className="w-4 h-4 text-neutral-500" />
+                      {row.label}
+                    </p>
+                    <p className="text-xs text-neutral-500">{row.detail}</p>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-xs shrink-0 ${
+                      row.ok
+                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                        : 'bg-amber-100 text-amber-800 border border-amber-200'
+                    }`}
+                  >
+                    {row.ok ? 'Active' : 'Setup Needed'}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="bg-white border border-neutral-200 rounded-lg p-5 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <h3 className="font-heading text-base font-bold uppercase tracking-wide text-neutral-900 flex items-center gap-2">
+                  <ShieldCheck className="w-5 h-5 text-[#055c38]" />
+                  <span>Flutterwave v4 Dashboard &amp; Production Alignment Checklist</span>
+                </h3>
+                <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-xs bg-neutral-100 text-neutral-700 self-start sm:self-center">
+                  Mode: {dashboard.system.flutterwave.env}
                 </span>
               </div>
-            ))}
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-neutral-50 border border-neutral-200 rounded-md text-xs">
+                <div className="min-w-0">
+                  <span className="font-semibold text-neutral-700 block mb-0.5">
+                    Production Webhook URL (Flutterwave Dashboard → Settings → Webhooks)
+                  </span>
+                  <code className="font-mono text-neutral-900 break-all">
+                    {dashboard.system.flutterwave.webhookUrl ||
+                      'https://auratint.vercel.app/api/webhooks/flutterwave'}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleCopyText(
+                      dashboard.system.flutterwave.webhookUrl ||
+                        'https://auratint.vercel.app/api/webhooks/flutterwave',
+                      'webhook-url'
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-neutral-900 hover:bg-neutral-800 text-white rounded-xs font-semibold shrink-0 cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{copiedKey === 'webhook-url' ? 'Copied' : 'Copy URL'}</span>
+                </button>
+              </div>
+
+              <ul className="space-y-2 text-xs text-neutral-700 list-disc pl-5">
+                <li>
+                  Confirm the Flutterwave Dashboard webhook URL is set to{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">
+                    https://auratint.vercel.app/api/webhooks/flutterwave
+                  </code>{' '}
+                  in the exact same mode (<strong className="uppercase">{dashboard.system.flutterwave.env}</strong>) as your v4 OAuth credentials.
+                </li>
+                <li>
+                  Confirm the Dashboard secret hash matches{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">FLW_WEBHOOK_SECRET_HASH</code>{' '}
+                  in Vercel Production alongside{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">FLW_ENV=live</code>,{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">FLW_CLIENT_ID</code>,{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">FLW_CLIENT_SECRET</code>, and{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">FLW_ENCRYPTION_KEY</code>.
+                </li>
+                <li>
+                  Keep all Flutterwave and email secrets server-only (never prefix with{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">NEXT_PUBLIC_</code> or{' '}
+                  <code className="font-mono bg-neutral-100 px-1 rounded-xs">VITE_</code>), and never log OAuth tokens or raw card details.
+                </li>
+              </ul>
+            </div>
           </div>
         )}
       </div>
