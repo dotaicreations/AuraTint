@@ -40,6 +40,7 @@ export interface OrderRecord {
   status: OrderPaymentStatus;
   flwTransactionId?: string;
   flwChargeId?: string;
+  flwCustomerId?: string;
   redirectUrl?: string;
   cardDetails?: CardDetailsRecord;
   createdAt: string;
@@ -912,12 +913,145 @@ function extractTransferDetails(
   };
 }
 
+const COUNTRY_NAME_TO_ISO2: Record<string, string> = {
+  nigeria: 'NG',
+  'united states': 'US',
+  usa: 'US',
+  'united states of america': 'US',
+  'united kingdom': 'GB',
+  uk: 'GB',
+  canada: 'CA',
+  ghana: 'GH',
+  kenya: 'KE',
+  'south africa': 'ZA',
+  australia: 'AU',
+  germany: 'DE',
+  france: 'FR',
+  italy: 'IT',
+  spain: 'ES',
+  netherlands: 'NL',
+  ireland: 'IE',
+  india: 'IN',
+  brazil: 'BR',
+  mexico: 'MX',
+  'united arab emirates': 'AE',
+  uae: 'AE',
+  rwanda: 'RW',
+  uganda: 'UG',
+  tanzania: 'TZ',
+  egypt: 'EG',
+  cameroon: 'CM',
+  senegal: 'SN',
+  'ivory coast': 'CI',
+  "cote d'ivoire": 'CI',
+  japan: 'JP',
+  china: 'CN',
+  singapore: 'SG',
+};
+
+const ISO2_TO_CALLING_CODE: Record<string, string> = {
+  NG: '234',
+  US: '1',
+  CA: '1',
+  GB: '44',
+  GH: '233',
+  KE: '254',
+  ZA: '27',
+  AU: '61',
+  DE: '49',
+  FR: '33',
+  IT: '39',
+  ES: '34',
+  NL: '31',
+  IE: '353',
+  IN: '91',
+  BR: '55',
+  MX: '52',
+  AE: '971',
+  RW: '250',
+  UG: '256',
+  TZ: '255',
+  EG: '20',
+  CM: '237',
+  SN: '221',
+  CI: '225',
+  JP: '81',
+  CN: '86',
+  SG: '65',
+};
+
+function mapCountryToIso2(rawCountry?: string): string | undefined {
+  if (!rawCountry) return undefined;
+  const trimmed = rawCountry.trim();
+  if (/^[A-Za-z]{2}$/.test(trimmed)) return trimmed.toUpperCase();
+  return COUNTRY_NAME_TO_ISO2[trimmed.toLowerCase()];
+}
+
+function splitCustomerName(fullName: string): { first: string; last: string } {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return { first: 'AuraTint', last: 'Customer' };
+  if (parts.length === 1) return { first: parts[0].slice(0, 60), last: 'Customer' };
+  return {
+    first: parts[0].slice(0, 60),
+    last: parts.slice(1).join(' ').slice(0, 60),
+  };
+}
+
+function parsePhoneParts(
+  rawPhone: string,
+  countryIso2?: string
+): { country_code: string; number: string } | undefined {
+  const trimmed = rawPhone.trim();
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 7) return undefined;
+
+  if (trimmed.startsWith('+') && digits.length >= 10) {
+    // Check common 1-, 2-, and 3-digit calling codes matching the customer country first
+    const hintCode = countryIso2 ? ISO2_TO_CALLING_CODE[countryIso2] : undefined;
+    if (hintCode && digits.startsWith(hintCode) && digits.length - hintCode.length >= 7) {
+      return {
+        country_code: hintCode,
+        number: digits.slice(hintCode.length),
+      };
+    }
+    const inferredCode = digits.length > 11 ? digits.slice(0, 3) : digits.slice(0, 1);
+    return {
+      country_code: inferredCode,
+      number: digits.slice(inferredCode.length),
+    };
+  }
+
+  const countryCode = (countryIso2 && ISO2_TO_CALLING_CODE[countryIso2]) || '1';
+  const localNumber = digits.startsWith('0') && countryCode === '234' ? digits.slice(1) : digits;
+  return {
+    country_code: countryCode,
+    number: localNumber.slice(0, 15),
+  };
+}
+
+function extractEntityId(payload: Record<string, unknown>): string | undefined {
+  const data = payload.data;
+  const record = (
+    Array.isArray(data)
+      ? data[0]
+      : data && typeof data === 'object'
+      ? data
+      : payload
+  ) as Record<string, unknown> | undefined;
+  if (!record) return undefined;
+  if (record.id !== undefined && record.id !== null) {
+    return String(record.id);
+  }
+  return undefined;
+}
+
 export async function initializeFlutterwaveCheckout(params: {
   order: OrderRecord;
   returnUrl: string;
 }): Promise<{
   redirectUrl: string | null;
   flwChargeId?: string;
+  flwCustomerId?: string;
   upstreamStatus: string;
   transferDetails: ReturnType<typeof extractTransferDetails>;
 }> {
@@ -926,80 +1060,180 @@ export async function initializeFlutterwaveCheckout(params: {
   const normalizedAmount = normalizeChargeAmount(order.amount, order.currency);
   order.amount = normalizedAmount;
 
-  const idempotencyKey = generateAlphanumericHeaderKey(order.txRef);
-  const traceId = generateAlphanumericHeaderKey();
+  const countryIso2 = mapCountryToIso2(order.customer.country);
+  const name = splitCustomerName(order.customer.name);
+  const phone = parsePhoneParts(order.customer.phone, countryIso2);
 
-  const payload = {
-    reference: order.txRef,
-    tx_ref: order.txRef,
+  // Flutterwave API v4 has NO `/payments` endpoint (that was v3 `/v3/payments` and returns 404
+  // "Resource not found" on v4). In v4, register/resolve the customer via POST /customers first,
+  // then attempt POST /orders when supported — keeping Step 1 of in-page checkout unblocked
+  // because no card/payment_method has been collected yet.
+  let flwCustomerId: string | undefined;
+  const customerIdempotencyKey = generateAlphanumericHeaderKey(`cus${order.txRef}`);
+  const customerTraceId = generateAlphanumericHeaderKey();
+
+  const customerPayload: Record<string, unknown> = {
+    email: order.customer.email,
+    name,
+    ...(phone ? { phone } : {}),
+    ...(order.customer.address && order.customer.city && countryIso2
+      ? {
+          address: {
+            line1: order.customer.address.slice(0, 120),
+            city: order.customer.city.slice(0, 80),
+            ...(order.customer.state ? { state: order.customer.state.slice(0, 80) } : {}),
+            ...(order.customer.postalCode
+              ? { postal_code: order.customer.postalCode.slice(0, 20) }
+              : {}),
+            country: countryIso2,
+          },
+        }
+      : {}),
+  };
+
+  try {
+    const customerRes = await flwAuthenticatedFetch('/customers', {
+      method: 'POST',
+      body: customerPayload,
+      idempotencyKey: customerIdempotencyKey,
+      traceId: customerTraceId,
+    });
+
+    if (customerRes.status >= 200 && customerRes.status < 300) {
+      flwCustomerId = extractEntityId(customerRes.data);
+    } else if (customerRes.status === 409) {
+      const lookupRes = await flwAuthenticatedFetch(
+        `/customers?email=${encodeURIComponent(order.customer.email)}`,
+        { method: 'GET' }
+      );
+      if (lookupRes.status >= 200 && lookupRes.status < 300) {
+        flwCustomerId = extractEntityId(lookupRes.data);
+      }
+    } else {
+      const errInfo = summarizeUpstreamError(customerRes.data);
+      logFlwDiagnostic('warn', 'v4_customer_create_non_ok', {
+        env: cfg.env,
+        endpoint: '/customers',
+        httpStatus: customerRes.status,
+        txRef: order.txRef,
+        traceId: customerRes.traceId,
+        errorCode: errInfo.code,
+        errorMessage: errInfo.message,
+        validationErrors: errInfo.validationErrors,
+      });
+    }
+  } catch (err) {
+    // Only fail hard when OAuth credentials themselves are invalid/missing; keep reference creation
+    // working for transient customer-profile sync hiccups.
+    if (err instanceof FlutterwaveConfigError) {
+      throw err;
+    }
+    logFlwDiagnostic('warn', 'v4_customer_create_skipped', {
+      env: cfg.env,
+      txRef: order.txRef,
+      reason: err instanceof Error ? err.message.slice(0, 180) : 'unknown_error',
+    });
+  }
+
+  if (flwCustomerId) {
+    order.flwCustomerId = flwCustomerId;
+  }
+
+  // Attempt Flutterwave v4 `/orders` initialization (never the nonexistent v3 `/payments` path).
+  const orderIdempotencyKey = generateAlphanumericHeaderKey(`ord${order.txRef}`);
+  const orderTraceId = generateAlphanumericHeaderKey();
+  const safeV4Reference = order.txRef.replace(/[^a-zA-Z0-9-]/g, '-').slice(0, 42);
+
+  const orderPayload: Record<string, unknown> = {
+    reference: safeV4Reference,
     amount: normalizedAmount,
     currency: order.currency,
     redirect_url: returnUrl,
-    customer: {
-      name: order.customer.name,
-      email: order.customer.email,
-      phone_number: order.customer.phone,
-    },
+    ...(flwCustomerId ? { customer_id: flwCustomerId } : {}),
     meta: {
       store: 'AuraTint',
       tx_ref: order.txRef,
-      shipping_protection: order.shippingProtection,
-      item_count: order.items.reduce((acc, it) => acc + it.quantity, 0),
-    },
-    customizations: {
-      title: 'AuraTint Checkout',
-      description: `AuraTint Order ${order.txRef}`,
-      logo: 'https://res.cloudinary.com/ddooxjfmq/image/upload/e_trim/v1798376698/IMG_8254_cmadet.png',
+      shipping_protection: String(order.shippingProtection),
+      item_count: String(order.items.reduce((acc, it) => acc + it.quantity, 0)),
     },
   };
 
-  // Call Flutterwave v4 OAuth-authenticated payment creation endpoint with alphanumeric X-Idempotency-Key
-  const response = await flwAuthenticatedFetch('/payments', {
-    method: 'POST',
-    body: payload,
-    idempotencyKey,
-    traceId,
-  });
+  let redirectUrl: string | null = null;
+  let flwChargeId: string | undefined;
+  let transferDetails: ReturnType<typeof extractTransferDetails> = null;
+  let upstreamStatus = flwCustomerId ? 'customer_ready' : 'initialized_local';
 
-  if (response.status >= 200 && response.status < 300) {
-    const redirectUrl = extractRedirectUrl(response.data);
-    const details = extractTransactionDetails(response.data);
-    const transferDetails = extractTransferDetails(response.data, order);
-    if (details?.id) {
-      order.flwChargeId = details.id;
-      txRefByFlwId.set(details.id, order.txRef);
+  try {
+    const orderRes = await flwAuthenticatedFetch('/orders', {
+      method: 'POST',
+      body: orderPayload,
+      idempotencyKey: orderIdempotencyKey,
+      traceId: orderTraceId,
+    });
+
+    if (orderRes.status >= 200 && orderRes.status < 300) {
+      redirectUrl = extractRedirectUrl(orderRes.data);
+      const details = extractTransactionDetails(orderRes.data);
+      transferDetails = extractTransferDetails(orderRes.data, order);
+      if (details?.id) {
+        flwChargeId = details.id;
+        order.flwChargeId = details.id;
+        txRefByFlwId.set(details.id, order.txRef);
+      }
+      if (redirectUrl) {
+        order.redirectUrl = redirectUrl;
+      }
+      upstreamStatus = typeof orderRes.data.status === 'string' ? orderRes.data.status : 'created';
+    } else {
+      const errInfo = summarizeUpstreamError(orderRes.data);
+      logFlwDiagnostic('warn', 'v4_order_initialize_deferred', {
+        env: cfg.env,
+        endpoint: '/orders',
+        httpStatus: orderRes.status,
+        txRef: order.txRef,
+        traceId: orderRes.traceId,
+        idempotencyKeyLength: orderIdempotencyKey.length,
+        currency: order.currency,
+        amount: normalizedAmount,
+        hasCustomerId: Boolean(flwCustomerId),
+        errorCode: errInfo.code,
+        errorMessage: errInfo.message,
+        validationErrors: errInfo.validationErrors,
+      });
+
+      // On v4 accounts where /orders requires a payment_method_id (not yet collected on Step 1)
+      // or returns 404/400/422, keep the server-created order reference active so Step 2 (PAY) opens cleanly.
+      if (
+        orderRes.status !== 404 &&
+        orderRes.status !== 400 &&
+        orderRes.status !== 422 &&
+        orderRes.status !== 405
+      ) {
+        const message =
+          errInfo.message ||
+          `Flutterwave v4 order initialization returned HTTP ${orderRes.status}.`;
+        throw new FlutterwaveUpstreamError(message, 502);
+      }
     }
-    if (redirectUrl) {
-      order.redirectUrl = redirectUrl;
+  } catch (err) {
+    if (err instanceof FlutterwaveConfigError || err instanceof FlutterwaveUpstreamError) {
+      throw err;
     }
-    order.updatedAt = new Date().toISOString();
-    return {
-      redirectUrl,
-      flwChargeId: details?.id,
-      upstreamStatus: typeof response.data.status === 'string' ? response.data.status : 'created',
-      transferDetails,
-    };
+    logFlwDiagnostic('warn', 'v4_order_initialize_network_deferred', {
+      env: cfg.env,
+      txRef: order.txRef,
+      reason: err instanceof Error ? err.message.slice(0, 180) : 'unknown_error',
+    });
   }
 
-  const errInfo = summarizeUpstreamError(response.data);
-  logFlwDiagnostic('error', 'payment_reference_creation_failed', {
-    env: cfg.env,
-    endpoint: '/payments',
-    httpStatus: response.status,
-    txRef: order.txRef,
-    traceId: response.traceId,
-    idempotencyKeyLength: idempotencyKey.length,
-    currency: order.currency,
-    amount: normalizedAmount,
-    errorCode: errInfo.code,
-    errorMessage: errInfo.message,
-    validationErrors: errInfo.validationErrors,
-  });
-
-  const message =
-    errInfo.message ||
-    `Flutterwave v4 checkout initialization returned HTTP ${response.status}.`;
-  throw new FlutterwaveUpstreamError(message, 502);
+  order.updatedAt = new Date().toISOString();
+  return {
+    redirectUrl,
+    flwChargeId,
+    flwCustomerId,
+    upstreamStatus,
+    transferDetails,
+  };
 }
 
 export async function verifyFlutterwaveTransaction(params: {
@@ -1032,13 +1266,22 @@ export async function verifyFlutterwaveTransaction(params: {
   let response: { status: number; traceId: string; data: Record<string, unknown> } | null = null;
   let usedEndpoint = '';
 
-  // Query Flutterwave v4 /charges endpoints exclusively with OAuth 2.0 Bearer auth
+  // Query Flutterwave v4 /charges endpoints exclusively with OAuth 2.0 Bearer auth,
+  // falling back to v4 /orders if a charge lookup returns 404 for an order ID/reference.
   if (transactionId) {
     usedEndpoint = `/charges/${encodeURIComponent(transactionId)}`;
     response = await flwAuthenticatedFetch(usedEndpoint, { method: 'GET' });
+    if (response.status === 404) {
+      usedEndpoint = `/orders/${encodeURIComponent(transactionId)}`;
+      response = await flwAuthenticatedFetch(usedEndpoint, { method: 'GET' });
+    }
   } else if (txRef) {
     usedEndpoint = `/charges?reference=${encodeURIComponent(txRef)}`;
     response = await flwAuthenticatedFetch(usedEndpoint, { method: 'GET' });
+    if (response.status === 404) {
+      usedEndpoint = `/orders?reference=${encodeURIComponent(txRef)}`;
+      response = await flwAuthenticatedFetch(usedEndpoint, { method: 'GET' });
+    }
   }
 
   if (!response || response.status >= 400) {

@@ -441,7 +441,11 @@ export function createApiApp(): express.Express {
               timestamp: new Date().toISOString(),
             })
           );
-          if (!readiness.inlineConfigured) {
+          if (
+            !readiness.inlineConfigured &&
+            mode !== 'inline' &&
+            !(upstreamErr instanceof FlutterwaveUpstreamError && upstreamErr.statusCode === 404)
+          ) {
             throw upstreamErr;
           }
         }
