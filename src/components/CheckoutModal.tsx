@@ -569,10 +569,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               >
                 Secure In-Page Checkout
               </h2>
-              <p className="text-[11px] text-neutral-400 flex items-center gap-1 mt-0.5 truncate">
-                <Lock className="w-3 h-3 text-emerald-400 shrink-0" />
-                <span>Server-verified via Flutterwave • No redirect away</span>
-              </p>
             </div>
           </div>
 
@@ -623,12 +619,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <div className="p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 flex items-start gap-2.5 text-xs">
                     <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                     <p className="leading-relaxed">
-                      <strong>Test/Setup notice:</strong> You can preview the full in-modal checkout steps and order reference creation now. Add{' '}
-                      <code className="font-mono bg-amber-100 px-1 rounded-xs">FLW_PUBLIC_KEY</code> (optional inline widget),{' '}
+                      <strong>Setup notice:</strong> Add{' '}
                       <code className="font-mono bg-amber-100 px-1 rounded-xs">FLW_CLIENT_ID</code>,{' '}
                       <code className="font-mono bg-amber-100 px-1 rounded-xs">FLW_CLIENT_SECRET</code>, and{' '}
                       <code className="font-mono bg-amber-100 px-1 rounded-xs">FLW_WEBHOOK_SECRET_HASH</code> in{' '}
-                      <strong>Settings → Secrets</strong> to process real verified payments.
+                      <strong>Settings → Secrets</strong> to process verified Flutterwave v4 payments.
                     </p>
                   </div>
                 )}
@@ -1137,9 +1132,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           className="w-full text-sm font-mono px-3.5 py-2.5 bg-white border border-neutral-300 rounded-sm focus:outline-hidden focus:border-black"
                         />
                       </div>
-                      <p className="text-[11px] text-neutral-500 leading-relaxed">
-                        Card numbers are never stored or sent unencrypted to AuraTint’s server. To accept live inline card charges, add <code className="font-mono bg-neutral-200 px-1 rounded-xs">FLW_PUBLIC_KEY</code> in Settings → Secrets.
-                      </p>
                       <button
                         type="submit"
                         disabled={isVerifying}
@@ -1241,7 +1233,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               )}
 
               {/* Footer Cancel Action */}
-              <div className="flex items-center justify-between pt-2 border-t border-neutral-200">
+              <div className="flex items-center justify-start pt-2 border-t border-neutral-200">
                 <button
                   type="button"
                   disabled={isCancelling}
@@ -1250,9 +1242,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 >
                   {isCancelling ? 'Cancelling...' : 'Cancel Payment'}
                 </button>
-                <span className="text-[11px] text-neutral-500">
-                  Order stays pending until verified server-side
-                </span>
               </div>
             </div>
           )}
